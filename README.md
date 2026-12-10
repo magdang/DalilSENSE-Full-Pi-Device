@@ -1,7 +1,7 @@
 # DalilSENSE-Full-Pi-Device
 
 Everything for the Raspberry Pi 5 wearable (IMPACTLab, DalilSENSE): GenX320 event camera + RGB camera, on a power bank.
-Plan and decisions: `docs/ADR-001-pi5-event-camera-wearable.md`. Rules for AI agents: `AGENT.md`.
+Plan and decisions: `docs/ADR-001-pi5-event-camera-wearable.md`; data size: `docs/ADR-002-event-data-size.md`. Rules for AI agents: `AGENT.md`.
 
 | Folder | Contents |
 |---|---|
@@ -9,7 +9,7 @@ Plan and decisions: `docs/ADR-001-pi5-event-camera-wearable.md`. Rules for AI ag
 | `third_party/rpi-sensor-drivers` | Prophesee GenX320 driver (needs kernel ≤ 6.12) |
 | `tools/event-camera` | Live event view (`evt_live.py`) + boot service |
 | `hardware/case` | 3D case: `Case Body Pi5` (body, middle frame, fit test); its scripts import from `Case Body V3` |
-| `docs` | ADR-001 |
+| `docs` | ADR-001 (plan), ADR-002 (data size) |
 | `data` | Recordings, one folder per recording (below) |
 
 ## Progress
@@ -22,8 +22,8 @@ Tick ☐ → ☑ as each check passes. If a check fails, use the fallback and mo
 |---|---|---|---|---|
 | ☐ | Thu evening | 0. Case printed + device assembled | Both cameras answer **before** the case is closed; boots on the power bank | Temporary camera plate |
 | ☐ | 08:00–09:00 | 1. Platform | Reboot → event camera streams with no manual step; kernel 6.12 pinned | Run `rp5_setup_v4l.sh` by hand |
-| ☐ | 09:00–09:45 | 2. Power + measurements | 10 min on the power bank, case closed: `vcgencmd get_throttled` = `0x0`; event rates and camera controls noted | Wall power; cap the event rate |
-| ☐ | 09:45–12:15 | 3. `evtget` (event recorder) | 10-min walking recording: 0 dropped buffers, CPU < 30%, file decodes | Python recorder |
+| ☐ | 09:00–10:15 | 2. Power + measurements | 10 min on the power bank, case closed: `vcgencmd get_throttled` = `0x0`; event rates noted; **EVT2.1 vs EVT3 size, zstd ratio, rate cap, biases chosen (ADR-002)** | Wall power; stay on EVT2.1 |
+| ☐ | 10:15–12:15 | 3. `evtget` (event recorder) | 10-min walking recording: 0 dropped buffers, CPU < 30%, file decodes | Python recorder |
 | | 12:15–12:45 | Lunch | | |
 | ☐ | 12:45–14:30 | 4. RGB recorder | 4 images/s at 640×360 with sensor timestamps | C++ `rgbget` with `libcamerasrc` |
 | ☐ | 14:30–15:30 | 5. Flash test (pairing) | RGB↔event offset < 10 ms, or a steady value to subtract | Store the offset, correct in the converter |

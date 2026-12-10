@@ -41,7 +41,7 @@ A **Prophesee GenX320** event camera (320×320) has to be added. No driver for i
 ### Forces
 
 - **Data rate.** The camera delivers ~400 MB/s of *buffers* (248 × 1.6 MB), but most of each buffer is padding after an end-of-frame marker. The real event payload is small when the scene is calm and large when there's a lot of motion. In a hand-wave test it was ~2,100 events per frame, about 0.5 M events/s. The design must survive peaks without losing data silently.
-- **JSON is expensive for events.** At ~20 bytes per event in JSON, 1 M events/s is ~20 MB/s of text, plus the CPU to write it. That's too much for an SD card and a Pi on battery. Raw EVT2.1 needs ~2–8 bytes per event.
+- **JSON is expensive for events.** At ~20 bytes per event in JSON, 1 M events/s is ~20 MB/s of text, plus the CPU to write it. That's too much for an SD card and a Pi on battery. Raw EVT2.1 measured ~8 bytes per event on our data; EVT3 should be about half (ADR-002).
 - **Power bank.** A Pi 5 wants 5 V / 5 A. Most power banks give 5 V / 3 A, which works but limits USB current, and voltage dips cause throttling or resets.
 - **Clock.** The Jetson's clock was wrong after every boot until it reached the internet. The Pi 5 has an on-board real-time clock (it needs a small backup battery).
 - **One-day scope.** Every component must be small, testable alone, and have a fallback.
@@ -109,7 +109,7 @@ No kernel driver needs to be written: Prophesee's driver already works on the Pi
 
 #### Option D: Write JSON per event, live on the Pi
 
-Rejected: 5–10× more data than raw, CPU-bound in any language on the Pi, and it would miss events at peaks. JSON is produced afterwards instead (Decision 3).
+Rejected: about 2.5× more data than raw EVT2.1 (~20 vs ~8 bytes per event), more against EVT3, CPU-bound in any language on the Pi, and it would miss events at peaks. JSON is produced afterwards instead (Decision 3).
 
 ### RGB capture
 
