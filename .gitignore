@@ -1,0 +1,7 @@
+# Recordings stay local (GBs); only the folder's placeholder is tracked
+data/*
+!data/.gitkeep
+.DS_Store
+__pycache__/
+*.pyc
+.venv/

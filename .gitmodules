@@ -1,0 +1,7 @@
+[submodule "repos/wearable"]
+	path = repos/wearable
+	url = https://github.com/cmu-impactlab/wearable.git
+	branch = jetson-nov-2026
+[submodule "third_party/rpi-sensor-drivers"]
+	path = third_party/rpi-sensor-drivers
+	url = https://github.com/prophesee-ai/rpi-sensor-drivers.git
