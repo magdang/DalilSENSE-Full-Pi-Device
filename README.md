@@ -12,7 +12,9 @@ Plan and decisions: `docs/ADR-001-pi5-event-camera-wearable.md`. Rules for AI ag
 | `docs` | ADR-001 |
 | `data` | Recordings, one folder per recording (below) |
 
-## Progress: Friday, Dec 11 (from 08:00)
+## Progress
+
+### Friday, Dec 11 (from 08:00): the device records
 
 Tick ☐ → ☑ as each check passes. If a check fails, use the fallback and move on. Details per block are in the ADR.
 
@@ -30,7 +32,22 @@ Tick ☐ → ☑ as each check passes. If a check fails, use the fallback and mo
 | ☐ | 18:00–19:00 | 7. Start/stop + boot | Power on → ready; Start/Stop from the phone; click times in `run.json` | `record.sh` over SSH |
 | ☐ | 19:00–20:00 | 8. Wear it | 30-min walk on the power bank: no drops, no throttling | Shorter walk |
 | ☐ | 20:00–21:00 | 9. Hand-off | PRs open; results note to the professor | |
-| ☐ | stretch | 10. Dashboard | Event camera in the `wearable` dashboard | Next week |
+
+### Saturday, Dec 12 (from 08:00): the dashboard
+
+Goal: the `wearable` dashboard runs on the Pi and records the event camera + RGB, started and stopped from the phone.
+
+| ☐ | When | Block | Done when | Fallback |
+|---|---|---|---|---|
+| ☐ | 08:00–09:00 | 11. Dashboard on the Pi | `wearable` in a venv on the Pi, service on 8080 + port 80; page opens at `http://<pi>.local` with the Wi-Fi pill | Run `uvicorn` by hand |
+| ☐ | 09:00–11:00 | 12. Event camera as a sensor | "Event camera" checkbox; Start/Stop runs `evtget` (new `evt_argv` in `session.py`, routes in `app.py`) | — (core of the day) |
+| ☐ | 11:00–12:00 | 13. RGB on the Pi | The RGB sensor runs `rgbget_pi.py` with the same options and file names | Keep Friday's RGB script outside the dashboard |
+| | 12:00–12:30 | Lunch | | |
+| ☐ | 12:30–14:00 | 14. Live view | Event preview + RGB live view on the page (checkboxes, off by default) | Event preview from `evt_live.py` on port 8000 |
+| ☐ | 14:00–15:30 | 15. After Stop | Click times in `run.json`; JSON converter runs; `sync.csv` pairs RGB ↔ event windows; recordings table shows the event rows with size/duration | Convert on the Mac |
+| ☐ | 15:30–16:30 | 16. Pi build | Thermal, IMU, ZED and Bluetooth hidden on the Pi (one setting); event camera + RGB on by default | Leave them unticked |
+| ☐ | 16:30–17:30 | 17. Full test from the phone | Power bank → boot → dashboard → Start → 10-min walk → Stop → files and JSON present → download | Friday's start/stop page |
+| ☐ | 17:30–18:30 | 18. Hand-off | PR on `wearable` (Pi support), README updated, note to the professor | |
 
 ## `data/<group>/` (group = Start click time, e.g. `g20261211T091500Z`)
 

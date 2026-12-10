@@ -218,7 +218,7 @@ Columns rather than one object per event make the file about 3× smaller and loa
 | `wearable` | **Reuse.** Plain Python; runs as is. Add the event sensor in `session.py` (an `evt_argv`), `app.py` and the page; teach `sync.py`/`check_run.py` the event stream; add Pi deploy files | Medium |
 | `rgbget` | **Rewrite the camera part** as a picamera2 back end with the same options and file names (fallback: `libcamerasrc` pipeline in the C++ tool) | Small–medium |
 | `imuget` | **Not used now** (no IMU on the Pi 5). Portable later: standard Linux I2C; enable `dtparam=i2c_arm=on` (bus 1 is the same header pins 3/5) | None |
-| `mlxget` | **Reuse later** if thermal is added: standard Linux I2C, same as `imuget` | Not this weekend |
+| `mlxget` | **Reuse later** if thermal is added: standard Linux I2C, same as `imuget` | Not now |
 | `zedget` | **Drop:** the ZED SDK needs an NVIDIA GPU | None |
 | `ble_sync.py` | **Not used:** recordings start and stop by clicking on the device's page | None |
 | `provision-nano.sh` | **New `provision-pi5.sh`**: kernel 6.12 pin, driver build, overlay, `rp5_setup_v4l.sh` at boot, services, Wi-Fi priorities | Small |
@@ -338,7 +338,7 @@ Friday starts with the **assembled device on its power bank** (Part 0, Thursday)
 | 18:00–19:00 | **7. Start/stop and boot** | Power on → ready; Start/Stop from your phone's browser; files land in one run folder | Start `record.sh` over SSH |
 | 19:00–20:00 | **8. Wear it** | 30-min walk on the power bank: no drops, no throttling, JSON produced | Shorter walk; note what failed |
 | 20:00–21:00 | **9. Hand-off** | Commits on branches, PRs, short note to the professor with the results | — |
-| (stretch) | **10. Dashboard** | Event camera appears in the `wearable` dashboard | Next week |
+| Saturday | **11–18. Dashboard** | The `wearable` dashboard records event camera + RGB from the phone | Friday's start/stop page |
 
 ### Block details
 
@@ -390,6 +390,25 @@ Friday starts with the **assembled device on its power bank** (Part 0, Thursday)
 
 ---
 
+## Saturday plan: the dashboard (deadline)
+
+The `wearable` dashboard must run on the Pi by **Saturday, Dec 12**. Friday leaves working recorders (`evtget`, `rgbget_pi.py`), the converter and `record.sh`; Saturday wires them into the dashboard. The block table with checks and fallbacks is in the folder's `README.md` (blocks 11–18).
+
+What changes in `wearable`:
+
+| File | Change |
+|---|---|
+| `server/session.py` | `EVTGET` path + `evt_argv()` (same options as the others: `-H -w <port> -o <dir> -s <sec>`); RGB binary → `rgbget_pi.py` on the Pi |
+| `server/app.py` | Event-camera service: status/start/stop routes, preview proxy; Start/Stop record the click times in the group's `run.json`; post-run step runs the JSON converter |
+| `server/templates/index.html`, `server/static/app.js` | "Event camera" checkbox, event live-view card, recordings rows for `evt-…` |
+| `server/sync.py`, `check_run.py` | Read the event stream (`frames.csv` / JSON windows) so `sync.csv` pairs RGB ↔ event windows; event checks (rate, gaps) |
+| config | One setting (e.g. `WEARABLE_DEVICE=pi5`) hides thermal, IMU, ZED and the Bluetooth pill and makes event camera + RGB the defaults |
+| `deploy/` | Pi 5 service file + `provision-pi5.sh` |
+
+Main risk: the dashboard's code assumes the Jetson's sensors in several places (thermal is the "primary" stream in `sync.py`, the recordings table, defaults). Keep the Jetson behaviour unchanged when the setting is absent, so one codebase serves both devices.
+
+---
+
 ## Risks and mitigations
 
 | Risk | Impact | Mitigation |
@@ -397,7 +416,7 @@ Friday starts with the **assembled device on its power bank** (Part 0, Thursday)
 | Power bank can't supply 5 A, so the Pi throttles or resets | Lost or partial runs | Test early (step 4). Use a 5 V/5 A USB-C PD bank or accept 3 A with no USB peripherals. Log `get_throttled` in `run.json` |
 | SD card too slow at high event rates | Dropped buffers | Measure (step 6); cap with the event-rate controller; A2/high-endurance card or USB SSD |
 | A system update removes kernel 6.12 | Camera stops working | `apt-mark hold` (step 1). Revert path: `config.txt.bak-before-612` |
-| RGB camera cable mismatch (Pi 5 uses 22-pin) | No RGB on Saturday | Check or buy a Standard–Mini cable before the weekend |
+| RGB camera cable mismatch (Pi 5 uses 22-pin) | No RGB on Friday | Check or buy a Standard–Mini cable before Thursday evening |
 | Pairing error larger than expected | Weak RGB↔event labels | Flash test (step 13); fit sensor↔host clock per run; correct a constant offset |
 | JSON files too big for long runs | Disk full | Raw is the primary record; convert only the needed segments; or a binary columnar format (`.npz`) if the team agrees |
 | Overheating in the closed case | Throttling | Heatsink ≤ 28 mm or the Active Cooler (check height and airflow); check `vcgencmd measure_temp` during the walk |
