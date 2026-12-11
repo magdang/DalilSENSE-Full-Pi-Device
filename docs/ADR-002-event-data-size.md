@@ -101,6 +101,22 @@ A 64–128 GB A2 card or a USB 3 SSD. It's cheap and removes the space worry, bu
 
 All reductions after the first row are **estimates** until Friday's test. The EVT2.1 starting point is from one short hand-wave sample.
 
+## Measured on the Pi (2026-12-11, bench, `evtget` 0.1)
+
+| Test | Events | Size | Bytes/event | `zstd -3` |
+|---|---|---|---|---|
+| Still scene, 10 s, EVT2.1 | 1.40 M (0.14 M/s, sensor noise) | 16.2 MB | 11.6 | — |
+| Still scene, 10 s, EVT3 | 1.39 M (same) | 9.4 MB | 6.7 | — |
+| Hand waving, 20 s, EVT2.1 | 12.1 M (0.6 M/s) | 106.5 MB | 8.8 | 2.0× → 4.4 B/event |
+| Hand waving, 20 s, EVT3 | 34.6 M (1.7 M/s) | 145.9 MB | 4.2 | 1.4× → 3.0 B/event |
+
+- **EVT3 is 1.7× (still) to 2.1× (motion) smaller** than EVT2.1 for the same events. Both files decode to exactly the event count `evtget` reported, with every event inside 320×320 (`check_raw.py`).
+- **`zstd` adds 1.4× on EVT3** (2.0× on EVT2.1). EVT3 + `zstd` ≈ 3 bytes per event, **≈ 3× smaller than raw EVT2.1**.
+- **Noise floor:** a still scene still produces ~0.14 M events/s with the default biases. That's what bias tuning would target.
+- 10-minute walk, EVT3 (+ `zstd`): ≈ 0.56 (≈0.4) GB at the noise floor (still scene: 0.94 MB/s measured), 1.5 (1.1) GB at 0.6 M/s, 4.4 (3.1) GB at 1.7 M/s.
+
+**Decision confirmed:** EVT3 by default; `zstd` after Stop is optional (1.4×). The rate cap and biases still need the walking rate.
+
 ## Consequences
 
 - **Easier:** a 10-minute walk takes well under 1–2 GB; several walks fit on the card; downloads take about a minute.

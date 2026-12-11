@@ -58,7 +58,7 @@ A **Prophesee GenX320** event camera (320×320) has to be added. No driver for i
    - `run.json`: settings, the Start/Stop click times, clock offsets, dropped-buffer count, power/throttling state.
    It stops cleanly if free disk space drops below a limit. It has the same command-line shape as the other tools (`-o` output dir, `-s` seconds, `-w` preview port, `-l` live only, `-H` headless), so the dashboard can start it like any sensor.
 2. **RGB on the Pi through `picamera2`** (a new small `rgbget` back end, Python). It keeps the existing file names (`rgb_capture_<sensor>_<idx>_<ms>.jpg`), so `sync.py` and `check_run.py` keep working. Each image's time comes from the camera's own **sensor timestamp**, on the same kernel clock as the event buffers.
-3. **JSON is produced after the recording, not during it.** A converter (`evt_windows.py`) cuts the event stream into one window per RGB image. For each window it writes `evt_capture_<idx>_<ms>.json`, shaped like the thermal JSON, with the events as columns (`t_us`, `x`, `y`, `p`) and the matching RGB file name. It runs as the dashboard's post-run step on the Pi, or on the Mac for long runs.
+3. **JSON (for sharing) and HDF5 (for training) are produced after the recording, not during it.** A converter (`evt_windows.py`) cuts the event stream into one window per RGB image. For each window it writes `evt_capture_<idx>_<ms>.json`, shaped like the thermal JSON, with the events as columns (`t_us`, `x`, `y`, `p`) and the matching RGB file name. It runs as the dashboard's post-run step on the Pi, or on the Mac for long runs.
 4. **Reuse the `wearable` dashboard unchanged where possible**, adding an "Event camera" sensor next to RGB. Thermal, IMU and ZED are not used on this build, and the Bluetooth listener (`ble_sync.py`) isn't installed.
 5. **Time reference = the click.** Pressing **Start** starts both recorders with one group id and records the click itself in `run.json`: wall-clock ms (from the Pi's clock, kept right by the internet over hotspot/Wi-Fi and by the Pi 5's real-time clock) and the kernel monotonic time. Every RGB image and event is then also given as time **since the click** (`t_rel_ms`), and pressing **Stop** records the stop click the same way.
 
@@ -387,6 +387,49 @@ Friday starts with the **assembled device on its power bank** (Part 0, Thursday)
 **9. Hand-off (20:00–21:00)**
 - Commit `evtget` (new repo `cmu-impactlab/evtget`), the RGB back end, converter and deploy files on branches; open PRs.
 - Note to the professor: what works, measured numbers (event rates, pairing offset, power), what's next.
+
+---
+
+## Training data for object recognition (added 2026-12-11)
+
+The recordings will train object-recognition models, so two pieces join the plan.
+
+### HDF5 export (Friday block 6)
+
+The converter writes, next to the JSON for sharing, one training file per recording, in the layout of public event datasets such as DSEC:
+
+```
+events.h5
+  /events/x   uint16      pixel column (0..319)
+  /events/y   uint16      pixel row (0..319)
+  /events/p   uint8       1 = brighter (ON), 0 = darker (OFF)
+  /events/t   int64       microseconds, on the Pi's monotonic clock (same clock as the RGB images)
+  /ms_to_idx  uint64      index of the first event at or after each millisecond since t_offset
+  /t_offset   int64       time of the first event (µs)
+  attrs: format, width, height, camera controls (biases, rate cap), start/stop click times
+```
+
+- Written with gzip/lzf compression and chunked, so any time window loads without reading the whole file.
+- `t` maps the camera's own clock to the Pi's clock with the per-buffer timestamps in `frames.csv` (a line fitted over the recording).
+- The network's input (stacked histograms, voxel grid, time surface, event frame) is computed from this file at training time; nothing is fixed at recording time.
+- `events.raw` stays the original; `events.h5` can always be regenerated.
+
+### RGB ↔ event calibration (Friday block 9)
+
+To move labels from the AI Camera's images to the event camera (pseudo-labels), we need where each camera looks and how they sit relative to each other:
+
+- **Pattern:** a checkerboard shown **blinking** on a laptop screen (an event camera sees only changes, so a still pattern is invisible), held at ~10–15 poses.
+- **Recording:** both cameras at once with `record.sh`; the event side is turned into images of the blinking pattern.
+- **Result:** intrinsics of each camera + the rotation/translation between them (OpenCV stereo calibration), saved in `calibration/` with the date and the camera-head version.
+- **Check:** a box drawn on an RGB image lands on the matching event pixels.
+- **Redo** whenever the camera head is taken apart or a camera is remounted.
+
+### Recording rules for training data
+
+- Same biases for a whole study; the rate cap set high (`--erc 2000000`–`3000000`) as a safety net only, since it thins events. `run.json` records both.
+- Clean noise and light flicker in software afterwards, not in the camera.
+- Vary rooms, lighting, walking speed and people; note the lighting per session.
+- Later (not this weekend): record the AI Camera's on-chip detections next to each RGB image as automatic labels; consider blurring faces in RGB kept only for labelling.
 
 ---
 
