@@ -9,6 +9,10 @@ Run on the Pi (driver loaded with `sudo dtoverlay genx320`):
     python3 evt_live.py /dev/video0 8000
     python3 evt_live.py /dev/video0 8000 EVT2.1   # skip format detection (used at boot)
 
+While evtget is recording, the camera is busy; show its preview file instead:
+    evtget -o DIR --preview /dev/shm/evtget_latest.bin
+    python3 evt_live.py /dev/shm/evtget_latest.bin 8000 EVT2.1
+
 Picture: grey = no change, white = got brighter (ON), black = got darker (OFF),
 over the last ~50 ms. Wave a hand in front of the lens.
 """
@@ -113,7 +117,40 @@ def detect(frames):
     return best
 
 
+def file_reader():
+    """Follow evtget's --preview file: it is replaced (renamed) about every 100 ms."""
+    fmt = FORCE_FMT if FORCE_FMT in DECODERS else "EVT2.1"
+    stats["fmt"] = fmt + " (preview file)"
+    dec = DECODERS[fmt]
+    print("Following %s as %s. Open http://<pi-address>:%d" % (DEV, fmt, PORT), flush=True)
+    last = None
+    while True:
+        time.sleep(0.02)
+        try:
+            st = os.stat(DEV)
+        except FileNotFoundError:
+            continue
+        if last == (st.st_ino, st.st_mtime_ns):
+            continue
+        last = (st.st_ino, st.st_mtime_ns)
+        with open(DEV, "rb") as f:
+            data = f.read()
+        ws = 8 if fmt == "EVT2.1" else 4
+        d = dec(data[: len(data) // ws * ws])
+        stats["frames"] += 1
+        if d is None:
+            continue
+        x, y, pol = d
+        ok = (x < W) & (y < H)
+        x, y, pol = x[ok], y[ok], pol[ok]
+        with lock:
+            np.add.at(acc, (y, x), pol.astype(np.int32) * 2 - 1)
+        stats["events"] += int(x.size)
+
+
 def reader():
+    if os.path.isfile(DEV):          # evtget's preview file, not a camera device
+        return file_reader()
     cmd = ["v4l2-ctl", "-d", DEV, "--stream-mmap", "--stream-to=-"]
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
     buf = bytearray(FRAME)
