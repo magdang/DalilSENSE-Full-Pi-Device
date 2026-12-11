@@ -1,0 +1,32 @@
+# evtget
+
+Records the GenX320 event camera on the Raspberry Pi 5 (ADR-001, decision 1).
+
+```
+make            # build on the Pi
+make test       # check the frame parser (also works on the Mac)
+
+./evtget -o ~/rec/test1 -s 60                               # 60 s recording
+./evtget -o ~/rec/test2 -s 60 --set-format evt3             # switch the camera to EVT3 first (ADR-002)
+./evtget -o ~/rec/test3 --preview /dev/shm/evtget_latest.bin   # until Ctrl+C, with live preview
+./evtget -o ~/rec/test4 -s 60 --erc 2000000                  # cap at 2 M events/s
+python3 check_raw.py ~/rec/test4 --png view.png              # decode, count, picture of 50 ms
+```
+
+Camera controls (`v4l2-ctl -d /dev/v4l-subdev2 -l`): `evt_format` 0/1/2 = EVT2/EVT2.1/EVT3; `erc_enable`, `erc_rate` (0–200,000,000, default 10,000,000); biases `bias_fo` 19–50 (34), `bias_hpf` 0–127 (40), `bias_diff_on` 24–78 (25), `bias_diff` 41–51 (51), `bias_diff_off` 19–127 (28), `bias_refr` 0–127 (10). Settings stay until the Pi restarts; every recording saves them in `run.json`.
+
+**Rate cap:** use `--erc RATE`, not `--ctrl erc_rate=…`. The driver resets the cap when streaming starts and only accepts a new rate together with `erc_enable` while streaming, so `evtget` applies it right after streaming starts.
+
+Live view while recording: `python3 ../event-camera/evt_live.py /dev/shm/evtget_latest.bin 8000 EVT2.1`.
+
+Output in the folder:
+
+| File | Contents |
+|---|---|
+| `events.raw` | `% …` header lines, then the camera's event data (only the valid part of each buffer) |
+| `frames.csv` | per buffer: `seq, mono_ns, wall_ms, offset, length, events, first_sensor_us, last_sensor_us` |
+| `run.json` | format, start/stop times, why it stopped, dropped buffers, camera controls, throttling |
+
+Exit code 0 = clean; 3 = something was dropped (see `run.json`). It stops by itself when free disk space falls below `--min-free-gb` (default 2).
+
+Not yet verified on the camera: the multi-plane path, that Prophesee's tools accept the header, and EVT3.

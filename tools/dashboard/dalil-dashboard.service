@@ -1,0 +1,20 @@
+[Unit]
+Description=DalilSENSE Pi dashboard (event camera recording + live view, port 80)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=pi
+WorkingDirectory=/home/pi
+# Port 80 so the page is just http://ershadpi.local ; the capability lets user pi bind it without root.
+Environment=DALIL_PORT=80
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+ExecStart=/usr/bin/python3 -u /home/pi/tools/dashboard/dashboard.py
+# SIGTERM makes the dashboard stop a running recording cleanly (files flushed) before exiting.
+KillSignal=SIGTERM
+TimeoutStopSec=90
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

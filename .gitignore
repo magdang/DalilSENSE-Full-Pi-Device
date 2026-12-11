@@ -5,3 +5,6 @@ data/*
 __pycache__/
 *.pyc
 .venv/
+# evtget build outputs
+tools/evtget/evtget
+tools/evtget/test_parse
