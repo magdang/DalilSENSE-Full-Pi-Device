@@ -23,7 +23,9 @@ What it does
   * Recordings list with one-click download (one .tar per recording). Folder names follow the
     Jetson: ~/data/<group>/evt-<group>/, rgb-<group>/, sync-<group>/sync.csv, run.json.
   * The page looks like the Jetson's "Wearable sensor recorder" (white), with the RGB images per
-    second and image size under "Sensor settings".
+    second and image size under "Show settings" in the Record box; logos and colours follow the ImpactLab project
+    page (cmu-impactlab.org/projects/dalilsense): ImpactLab logo at the top, CMU-Q, CS and S3D
+    logos at the bottom (files in logos/).
 
 Only Python's standard library + numpy + Pillow. Settings can be changed with
 environment variables (DALIL_PORT, DALIL_DATA, DALIL_EVTGET, DALIL_FORMAT, DALIL_ERC, DALIL_VIEW_FPS; for the
@@ -83,6 +85,7 @@ RGB_ARGS = os.environ.get("DALIL_RGB_ARGS", "")          # extra rgbget_pi optio
 RGB_PREVIEW = os.environ.get("DALIL_RGB_PREVIEW", "/dev/shm/dalil_rgb_preview.jpg")
 RGB_STATUS = os.environ.get("DALIL_RGB_STATUS", "/dev/shm/dalil_rgb_status.json")
 SETTINGS = Path(os.environ.get("DALIL_SETTINGS", HOME / ".config" / "dalil" / "dashboard.json"))
+LOGOS = HERE / "logos"                                   # ImpactLab and CMU-Q logos for the page (served, so it works offline)
 
 import pisync     # noqa: E402  (sync.csv after each recording)
 
@@ -659,81 +662,145 @@ PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>DalilSENSE Pi recorder</title>
 <style>
-/* same look as the Jetson's "Wearable sensor recorder" page; system fonts only, works offline */
-body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Ubuntu,"Helvetica Neue",Arial,sans-serif;
- max-width:1100px;margin:0 auto;padding:0 1em 2em;color:#222;line-height:1.5;background:#fff}
+/* same layout as the Jetson's "Wearable sensor recorder" page. Only four colours, nothing in between (no tints,
+   no opacity): white #ffffff (background), gray #4d4d4d (all text, lines), green #377e22 (Start, live, links),
+   red #de1a1a (Stop, recording, warnings). Text contrast on white (WCAG 2.2): gray 8.5:1 (AAA), green 5.0:1 and
+   red 4.9:1 (AA), white on green 5.0:1 and on red 4.9:1 (AA). Colour never carries a state alone: each state is
+   also written. Text levels differ by size and weight, not by lighter grays (which would lose contrast). Lines and fills are
+   quiet, Notion-like: the palette gray made transparent (--line, --fill), never a new hue, and never under text
+   so far that it drops below 4.5:1 (tags: green 4.6:1, red 4.5:1, gray 7.7:1).
+   Fonts installed on the device only (Avenir Next on Apple devices), works offline */
+body{font-family:"Avenir Next",Avenir,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Ubuntu,"Helvetica Neue",Arial,sans-serif;
+ max-width:1100px;margin:0 auto;padding:0 1em 2em;color:#4d4d4d;line-height:1.5;background:#fff;
+ --line:rgba(77,77,77,.12);--line-strong:rgba(77,77,77,.3);--fill:rgba(77,77,77,.04);--fill-hover:rgba(77,77,77,.07)}
+:focus-visible{outline:2px solid #377e22;outline-offset:2px}
+a{color:#377e22;text-underline-offset:2px}
+input[type=checkbox]{accent-color:#377e22}
 [hidden]{display:none!important}
-h2{font-size:1.05em;margin-top:1.5em}
-h3{font-size:.95em;color:#333;font-weight:600;margin:1em 0 .3em}
+h2{font-size:1.3em;font-weight:650;letter-spacing:-.01em;line-height:1.25;margin:1.8em 0 .55em;color:#4d4d4d}
+.topbar+h2{margin-top:.7em}
+h3{font-size:.95em;color:#4d4d4d;font-weight:600;margin:1em 0 .3em}
 section{margin-bottom:1.5em}
 label{display:inline-flex;gap:.4em;align-items:center}
-input,select,button{font:inherit;padding:.25em .5em;border-radius:10px}
-input,select{border:1px solid #ccc;background:#fff}
-button{cursor:pointer}button[disabled]{opacity:.5;cursor:default}
+input,select,button{font:inherit;padding:.25em .5em;border-radius:6px}
+input,select{border:1px solid var(--line-strong);background:#fff;color:#4d4d4d}
+button{cursor:pointer}
+button[disabled],#btn-start[disabled],#btn-stop[disabled]{background:var(--fill-hover);color:#4d4d4d;cursor:not-allowed}
 code,#sessions td:first-child{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.9em}
 .topbar{position:sticky;top:0;z-index:10;display:flex;align-items:center;justify-content:space-between;gap:.5em 1em;
- flex-wrap:wrap;margin:0 -1em 1em;padding:.8em 1em .7em;background:#fff;border-bottom:1px solid #e5e5e5}
-.topbar h1{font-size:1.15em;margin:0;white-space:nowrap}
-.pills{display:flex;gap:.4em;flex-wrap:wrap;justify-content:flex-end}
-.pill{font-weight:600;font-size:.82em;line-height:1.25;padding:.35em .8em;border:1px solid #ddd;border-radius:14px;
- background:#fafafa;color:#666;white-space:nowrap}
-.pill.rec{color:#b22;border-color:#e3b3b3;background:#fdf3f3}
-.pill.live{color:#1d6fb8;border-color:#b7d2ec;background:#f2f7fc}
-.pill.warn{color:#96620a;border-color:#ead7ae;background:#fdf8ec}
-@media(max-width:640px){.topbar{padding:.6em 1em .55em}.topbar h1{width:100%;font-size:1.05em}
+ flex-wrap:wrap;margin:0 -1em 1em;padding:.8em 1em .7em;background:#fff;border-bottom:1px solid var(--line)}
+.topbar h1{font-size:1.15em;margin:0;white-space:nowrap;font-weight:500;color:#4d4d4d}
+.brand{display:flex;align-items:center;gap:.8em}
+.brand-logo{display:block;height:40px;width:auto}
+.brand h1{border-left:1px solid var(--line);padding-left:.8em}
+.pills{display:flex;align-items:center;gap:.4em .6em;flex-wrap:wrap;justify-content:flex-end}
+.pill{display:inline-flex;align-items:center;height:2.1em;font-weight:600;font-size:.82em;line-height:1;padding:0 .75em;border:0;border-radius:4px;
+ text-box:trim-both cap alphabetic;   /* centre the letters themselves, not the font's line box (Avenir sits high) */
+ background:rgba(77,77,77,.06);color:#4d4d4d;white-space:nowrap}
+.pill.rec{color:#fff;background:#de1a1a}
+.pill.live{color:#377e22;background:rgba(55,126,34,.07)}
+.pill.warn{color:#de1a1a;background:rgba(222,26,26,.05)}
+/* the recorder's state: first, larger, with a dot, so it is found before anything else */
+#p-state{gap:.45em;font-size:.95em;padding:0 .8em;margin-right:.4em;font-variant-numeric:tabular-nums}
+/* Wi-Fi, power and temperature: light green while all is well (a warning turns them red) */
+#p-wifi:not(.warn):not(.rec),#p-power:not(.warn):not(.rec),#p-temp:not(.warn):not(.rec){background:rgba(55,126,34,.1)}
+#p-state::before{content:"";width:.55em;height:.55em;border-radius:50%;background:currentColor;flex:none}
+@media(max-width:640px){.topbar{padding:.6em 1em .55em}.brand{width:100%}.brand-logo{height:32px}.topbar h1{font-size:1.05em}
  .pills{width:100%;justify-content:flex-start}.pill{font-size:.78em;padding:.3em .7em}}
-.intro{color:#666;margin:0 0 1.2em;font-size:.92em}
-.muted{color:#888}
-#control-bar{padding:.6em .8em;background:#f4f4f4;border:1px solid #ddd;border-radius:10px}
-.step{font-weight:600;color:#444;margin:0 0 .4em}
+.intro{color:#4d4d4d;margin:0 0 1.2em;font-size:.92em}
+.muted{color:#4d4d4d}
+#control-bar{padding:.7em .9em;background:var(--fill);border:1px solid var(--line);border-radius:8px}
+.step{font-weight:500;color:#4d4d4d;margin:-.25em 0 .6em}
 .control-row{display:flex;flex-wrap:wrap;gap:.8em;align-items:center}
-.svc-toggle{font-weight:bold;color:#444}
-#btn-start{background:#2c6;color:#fff;border:1px solid #194;padding:.35em .9em}
-#btn-stop{background:#c44;color:#fff;border:1px solid #822;padding:.35em .9em}
-#banner{color:#c44;border:1px solid #c44;padding:.5em;border-radius:10px;margin:.6em 0 0;background:#fff}
-.feeds{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:.8em;align-items:start}
-.feed-card{margin:0;padding:.6em;border:1px solid #e3e3e3;background:#fafafa;border-radius:10px}
-.feed-card figcaption{font-weight:600;font-size:.9em;color:#444;margin-bottom:.4em}
-.feed-card img,.feed-card canvas{display:block;width:100%;border:1px solid #ccc;border-radius:10px;background:#eee}
+.svc-toggle{font-weight:bold;color:#4d4d4d}
+#btn-start,#btn-stop{min-height:44px;padding:0 1.3em;font-weight:600}
+#btn-start{background:#377e22;color:#fff;border:0}
+#btn-stop{background:#de1a1a;color:#fff;border:0}
+#banner{color:#de1a1a;font-weight:600;padding:.5em .7em;border-radius:6px;margin:.6em 0 0;background:rgba(222,26,26,.05)}
+.feeds{display:grid;grid-template-columns:3fr 4fr;gap:.8em;align-items:start}   /* 1:1 next to 4:3 = the same height */
+.feeds:has(#card-rgb[hidden]){grid-template-columns:minmax(0,560px)}
+@media(max-width:640px){.feeds{grid-template-columns:1fr}}
+.feed-card{margin:0;padding:.6em;background:var(--fill);border:1px solid var(--line);border-radius:8px}
+.feed-card figcaption{display:flex;justify-content:space-between;align-items:center;gap:.5em;font-weight:600;font-size:.95em;color:#4d4d4d;margin-bottom:.5em}
+.feed-card img,.feed-card canvas{display:block;width:100%;border-radius:6px;background:var(--fill-hover)}
 #feed-evt{aspect-ratio:1;image-rendering:pixelated}
 #feed-rgb{aspect-ratio:4/3}
-.feed-note{font-size:.85em;color:#666;margin:.4em 0 0;min-height:1.3em}
-.st{color:#666;font-weight:normal}.st.running{color:#b22;font-weight:bold}.st.live{color:#1d6fb8;font-weight:bold}
-.feed-placeholder{color:#888;margin:0;padding:2.5em .5em;text-align:center;border:1px dashed #ccc;border-radius:10px}
-#sensor-settings>details>summary{cursor:pointer;color:#555}
-.svc-config{display:flex;flex-wrap:wrap;gap:.6em 1em;align-items:center;color:#666;margin-top:.2em}
+.feed-note{font-size:.85em;color:#4d4d4d;margin:.4em 0 0;min-height:1.3em}
+.st{font-size:.85em;font-weight:600;padding:.2em .6em;border-radius:4px;color:#4d4d4d;background:rgba(77,77,77,.07)}
+.st.running{color:#fff;background:#de1a1a}.st.live{color:#377e22;background:linear-gradient(rgba(55,126,34,.07),rgba(55,126,34,.07)) #fff}   /* tint over white, not over the card, so it stays above 4.5:1 */
+.feed-placeholder{color:#4d4d4d;margin:0;padding:2.5em .5em;text-align:center;background:var(--fill-hover);border-radius:6px}
+/* the settings decide what the next recording saves, so they sit in the Record box, under the sensors */
+#sensor-settings{margin-top:.7em;padding-top:.6em;border-top:1px solid var(--line)}
+#sensor-settings>summary{cursor:pointer;color:#4d4d4d;min-height:28px;display:list-item}
+#sensor-settings>:last-child{margin-bottom:0}
+.svc-config{display:flex;flex-wrap:wrap;gap:.6em 1em;align-items:center;color:#4d4d4d;margin-top:.2em}
 #set-fps{width:4.5em}
-.hint{font-size:.85em;color:#888;margin:.3em 0 0}
-table{border-collapse:collapse;width:100%}
-th,td{border-bottom:1px solid #ddd;padding:.35em .5em;text-align:left}
-th{color:#666;font-weight:normal}
-.table-wrap{overflow-x:auto}#sessions td{white-space:nowrap}
+.hint{font-size:.85em;color:#4d4d4d;margin:.3em 0 0}
+/* recordings table, Notion-like: white sheet, faint grid, header on a light gray band, a firmer line between runs */
+table{border-collapse:separate;border-spacing:0;width:100%;background:#fff;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+th,td{padding:.5em .6em;text-align:left;vertical-align:middle}
+#sessions{font-size:.92em}
+th+th,td+td{border-left:1px solid var(--line)}
+thead th{background:rgba(77,77,77,.06);color:#4d4d4d;font-weight:600;font-size:.86em}
+tbody td{border-top:1px solid var(--line)}
+tbody tr.run td{border-top-color:rgba(77,77,77,.28)}   /* a run = its evt, rgb and sync rows */
+tbody tr:hover td{background:var(--fill)}
+#sessions .num{text-align:right}
+.table-wrap{overflow-x:auto;border-radius:8px}#sessions td{white-space:nowrap}
+.tag{display:inline-flex;align-items:center;height:1.75em;padding:0 .55em;border-radius:4px;font-size:.86em;font-weight:600;line-height:1;
+ text-box:trim-both cap alphabetic;color:#4d4d4d;background:linear-gradient(rgba(77,77,77,.07),rgba(77,77,77,.07)) #fff}
+/* tints painted over white, not over the row, so the letters stay above 4.5:1 also when a row is hovered */
+.tag.ok{color:#377e22;background:linear-gradient(rgba(55,126,34,.07),rgba(55,126,34,.07)) #fff}
+.tag.warn{color:#de1a1a;background:linear-gradient(rgba(222,26,26,.05),rgba(222,26,26,.05)) #fff}
+.tag.rec{color:#fff;background:#de1a1a}
 .sessions-bar{margin:.3em 0 .6em}
-.dl-latest{display:inline-block;background:#2c6;color:#fff;border:1px solid #194;padding:.3em .8em;border-radius:10px;
+.dl-latest{display:inline-block;background:#377e22;color:#fff;border:0;padding:.3em .8em;border-radius:6px;
  text-decoration:none;font-size:.9em}
-.dl-latest:hover{background:#1b5}
+.dl-latest:hover{background:#4d4d4d}
+.partners{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:1.2em 2em;margin-top:2.5em;
+ padding:1.4em .2em;border-top:1px solid var(--line);border-bottom:1px solid var(--line)}
+.partners img{display:block;height:30px;width:auto;max-width:100%}
+.partners .logo-cs{height:48px}.partners .logo-s3d{height:38px}   /* same visual size: the logos have different shapes */
+@media(max-width:640px){.partners{justify-content:center}.partners img{height:24px}.partners .logo-cs{height:40px}.partners .logo-s3d{height:30px}}
 </style></head><body>
-<header class="topbar"><h1>DalilSENSE Pi recorder</h1>
+<header class="topbar"><div class="brand"><img class="brand-logo" src="/logos/impactlab.png" alt="ImpactLab" width="158" height="40"><h1>DalilSENSE Pi recorder</h1></div>
 <div class="pills">
+<div id="p-state" class="pill" role="status">Checking cameras&hellip;</div>
 <div id="p-wifi" class="pill" title="Wi-Fi network the Pi is on, and its address there">Wi-Fi: checking&hellip;</div>
 <div id="p-power" class="pill" title="Power supply: under-voltage warnings and input voltage">Power: checking&hellip;</div>
 <div id="p-temp" class="pill" title="Processor temperature">&hellip;</div>
 <div id="p-disk" class="pill" title="Free space for recordings">&hellip;</div>
-<div id="p-state" class="pill">Checking cameras&hellip;</div>
 </div></header>
-<p class="intro">Record synchronized data from the event camera and the RGB camera, and download the recordings.</p>
 
 <h2>Record</h2>
+<p class="step" id="step">Choose sensors, then press Start recording</p>
 <section id="control-bar">
-<p class="step">Choose sensors, then press Start</p>
 <div class="control-row">
 <label class="svc-toggle" title="The event camera is always recorded"><input type="checkbox" checked disabled> Event camera</label>
 <label class="svc-toggle" id="rgb-toggle" hidden><input type="checkbox" id="sel-rgb"> RGB camera</label>
-<button id="btn-start" type="button">Start</button>
-<button id="btn-stop" type="button" disabled>Stop</button>
+<button id="btn-start" type="button">Start recording</button>
+<button id="btn-stop" type="button" disabled hidden>Stop recording</button>
 <span id="rec-time" class="muted"></span>
 </div>
 <p id="banner" hidden></p>
+<details id="sensor-settings">
+<summary id="set-summary">Show settings</summary>
+<div id="rgb-settings" hidden>
+<h3>RGB camera</h3>
+<form class="svc-config" onsubmit="return false">
+<label>Images saved per second <input id="set-fps" type="number" min="1" max="30" step="1"></label>
+<label>Image size <select id="set-size">
+<option value="507x380">507 &times; 380 (small files)</option>
+<option value="1014x760">1014 &times; 760 (default)</option>
+<option value="2028x1520">2028 &times; 1520 (most detail, large files)</option>
+</select></label>
+<span id="set-msg" class="muted"></span>
+</form>
+<p class="hint">The camera itself always runs at 30 frames per second; this sets how many of them are saved (1 to 30). A change applies to the next recording and cannot be made while recording.</p>
+</div>
+<h3>Event camera</h3>
+<p class="hint">The event camera has no frames per second: it reports every brightness change as it happens, up to <span id="erc">&hellip;</span> events per second. After each recording, <code>sync.csv</code> lists for every RGB image the event data recorded at that moment.</p>
+</details>
 </section>
 
 <section id="live-views">
@@ -753,37 +820,21 @@ th{color:#666;font-weight:normal}
 </div>
 </section>
 
-<section id="sensor-settings">
-<h2>Sensor settings</h2>
-<details>
-<summary id="set-summary">Show settings</summary>
-<div id="rgb-settings" hidden>
-<h3>RGB camera</h3>
-<form class="svc-config" onsubmit="return false">
-<label>images saved per second: <input id="set-fps" type="number" min="1" max="30" step="1"></label>
-<label>image size: <select id="set-size">
-<option value="507x380">507 &times; 380 (small files)</option>
-<option value="1014x760">1014 &times; 760 (default)</option>
-<option value="2028x1520">2028 &times; 1520 (most detail, large files)</option>
-</select></label>
-<span id="set-msg" class="muted"></span>
-</form>
-<p class="hint">The camera itself always runs at 30 frames per second; this sets how many of them are saved (1 to 30). A change applies to the next recording and cannot be made while recording.</p>
-</div>
-<h3>Event camera</h3>
-<p class="hint">The event camera has no frames per second: it reports every brightness change as it happens, up to <span id="erc">&hellip;</span> events per second. After each recording, <code>sync.csv</code> lists for every RGB image the event data recorded at that moment.</p>
-</details>
-</section>
-
 <section>
 <h2>Recordings</h2>
 <p class="intro">Each sensor's data from one Start is stored as its own row (evt-&hellip;, rgb-&hellip;, sync-&hellip;); rows from the same Start share the same time and download together.</p>
-<div class="sessions-bar"><a id="dl-latest" class="dl-latest" href="/download/latest.tar" hidden>&#x2B07; download latest run</a></div>
+<div class="sessions-bar"><a id="dl-latest" class="dl-latest" href="/download/latest.tar" hidden>&#x2B07;&#xFE0E; Download latest run</a></div>
 <div class="table-wrap">
-<table id="sessions"><thead><tr><th>recording</th><th>started</th><th>finished</th><th>duration</th><th>files</th><th>size</th><th>state</th><th></th></tr></thead><tbody></tbody></table>
+<table id="sessions"><thead><tr><th>Recording</th><th>Started</th><th>Finished</th><th class="num">Duration</th><th class="num">Files</th><th class="num">Size</th><th>State</th><th><span hidden>Download</span></th></tr></thead><tbody></tbody></table>
 </div>
-<p id="sessions-empty" class="muted" hidden>no recordings yet</p>
+<p id="sessions-empty" class="muted" hidden>No recordings yet. Press Start recording to make the first one.</p>
 </section>
+
+<footer class="partners">
+<img src="/logos/cmu-qatar.webp" alt="Carnegie Mellon University Qatar">
+<img class="logo-cs" src="/logos/cs-cmu-qatar.webp" alt="Computer Science, Carnegie Mellon University in Qatar">
+<img class="logo-s3d" src="/logos/s3d.png" alt="Software and Societal Systems Department">
+</footer>
 
 <script>
 const $=id=>document.getElementById(id);let recording=false,lastSet='';
@@ -839,7 +890,7 @@ function fmtS(s){if(s==null)return'';s=Math.round(s);const h=Math.floor(s/3600),
  return (h?h+':'+String(m).padStart(2,'0'):m)+':'+String(s%60).padStart(2,'0');}
 function fmtT(ms){if(!ms)return'';const d=new Date(ms),p=n=>String(n).padStart(2,'0');
  return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate())+' '+p(d.getHours())+':'+p(d.getMinutes())+':'+p(d.getSeconds());}
-function pill(id,text,cls){const e=$(id);e.textContent=text;e.className='pill'+(cls?' '+cls:'');}
+function pill(id,text,cls){const e=$(id);e.textContent=text;e.hidden=!text;e.className='pill'+(cls?' '+cls:'');}   // no text: no pill
 function stat(id,text,cls){const e=$(id);e.textContent=text;e.className='st'+(cls?' '+cls:'');}
 async function post(u){try{return await fetch(u,{method:'POST'});}catch(x){return {ok:false,json:async()=>({})};}}
 $('btn-start').onclick=async()=>{$('btn-start').disabled=true;await post('/api/start');await poll();loadRecs();};
@@ -854,30 +905,34 @@ function showSettings(s,rgbOk){const key=JSON.stringify(s)+rgbOk+recording;if(ke
  $('set-summary').textContent=rgbOk?('Show settings (RGB: '+s.rgb_fps+' images/s at '+s.rgb_size.replace('x',' × ')+')'):'Show settings';}
 async function poll(){let s;try{s=await (await fetch('/api/status')).json();}catch(x){pill('p-state','No connection','warn');return;}
  recording=s.mode==='recording';const r=s.rgb,e=s.evt||{},q=r.status||{};
- pill('p-state',recording?('Recording '+fmtS(s.elapsed_s)):(s.mode==='live'?'Ready':'Event camera off'),recording?'rec':(s.mode==='live'?'live':'warn'));
+ pill('p-state',recording?('Recording '+fmtS(s.elapsed_s)):(s.mode==='live'?'':'Event camera off'),recording?'rec':(s.mode==='live'?'live':'warn'));
  const p=s.power;pill('p-power',p.readable?('Power: '+(p.input_volts?p.input_volts.toFixed(2)+' V ':'')+(p.flags.length?p.flags.join(', '):'ok')):'Power: unknown',
   !p.readable?'warn':(p.flags.some(f=>f.includes('now'))?'rec':(p.flags.length?'warn':'')));
  pill('p-temp',s.sys.temp_c!=null?s.sys.temp_c.toFixed(0)+' °C':'temp ?',s.sys.temp_c>=80?'warn':'');
  pill('p-wifi','Wi-Fi: '+(s.sys.wifi||'?')+(s.sys.ip?' · '+s.sys.ip:''),s.sys.wifi?'':'warn');
  pill('p-disk',s.sys.disk_free_gb+' GB free',s.sys.disk_free_gb<5?'warn':'');
- $('btn-start').disabled=recording;$('btn-stop').disabled=!recording;
+ $('btn-start').disabled=recording;$('btn-stop').disabled=!recording;$('btn-start').hidden=recording;$('btn-stop').hidden=!recording;   // one button, in one place
+ $('step').textContent=recording?'Recording. Press Stop recording to finish and save it.':'Choose sensors, then press Start recording';
  $('rec-time').textContent=recording?('recording '+s.group):'';
  const errs=[s.error,s.view_error,r.available&&r.mode!=='off'?r.error:''].filter(Boolean);$('banner').hidden=!errs.length;$('banner').textContent=errs.join(' · ');
- stat('st-evt',recording?'recording':(s.mode==='live'?'live':'off'),recording?'running':(s.mode==='live'?'live':''));
+ stat('st-evt',recording?'Recording':(s.mode==='live'?'Live':'Off'),recording?'running':(s.mode==='live'?'live':''));
  $('note-evt').textContent=e.events_per_s!=null?((e.events_per_s/1e6).toFixed(2)+' M events/s'+(recording?(' · '+e.mb_per_s.toFixed(1)+' MB/s · '+e.mb_written.toFixed(0)+' MB · dropped '+(e.dropped+e.queue_full)):(' · '+e.format))+viewNote('event')):'waiting for the camera…';
  $('card-rgb').hidden=$('rgb-toggle').hidden=$('rgb-settings').hidden=!r.available;
  if(r.available){const on=r.mode!=='off',im=LIVE.views.rgb.el;im.hidden=!on;$('ph-rgb').hidden=on;setView('rgb',on);
   if(q.size)im.style.aspectRatio=q.size[0]+'/'+q.size[1];
-  stat('st-rgb',r.mode==='recording'?'recording':(r.mode==='live'?(recording?'live, not recorded':'live'):'off'),r.mode==='recording'?'running':(r.mode==='live'?'live':''));
+  stat('st-rgb',r.mode==='recording'?'Recording':(r.mode==='live'?(recording?'Live, not recorded':'Live'):'Off'),r.mode==='recording'?'running':(r.mode==='live'?'live':''));
   const exp=q.exposure_ms!=null?' · exposure '+q.exposure_ms.toFixed(1)+' ms':'';
   $('note-rgb').textContent=(r.mode==='recording'?((q.saved??0)+' images · '+(q.save_fps??'')+'/s · '+(q.mb_written??0).toFixed(0)+' MB · dropped '+(q.dropped??0)+exp):
    (r.mode==='live'?((q.size?q.size[0]+' × '+q.size[1]:'')+exp):''))+(on?viewNote('rgb'):'');
   $('ph-rgb').textContent=r.error||'not running';}
  showSettings(s.settings,r.available);$('erc').textContent=s.erc>0?(s.erc/1e6)+' million':'an unlimited number of';}
+function stateTag(t){t=String(t??'');   // done: green; recording: solid red; stopped early or dropped data: red; sync counts: gray
+ const c=t==='done'?'ok':(t==='recording'?'rec':(/stopped|dropped|failed/.test(t)?'warn':''));return '<span class="tag'+(c?' '+c:'')+'">'+esc(t)+'</span>';}
 async function loadRecs(){let r;try{r=await (await fetch('/api/recordings')).json();}catch(x){return;}
  $('sessions-empty').hidden=r.length>0;$('dl-latest').hidden=!r.some(x=>x.state!=='recording');
- $('sessions').querySelector('tbody').innerHTML=r.map(x=>'<tr><td>'+esc(x.name)+'</td><td>'+fmtT(x.started_ms)+'</td><td>'+fmtT(x.finished_ms)+'</td><td>'+fmtS(x.duration_s)+'</td><td>'+(x.files??'')+'</td><td>'+(x.size_mb??'')+' MB</td><td>'+esc(x.state)+'</td><td>'+
-  (x.state==='recording'?'':'<a href="/download/'+encodeURIComponent(x.group)+'.tar">download run</a>')+'</td></tr>').join('');}
+ $('sessions').querySelector('tbody').innerHTML=r.map((x,i)=>{const first=!i||r[i-1].group!==x.group;   // rows of one run share a group
+  return '<tr'+(first?' class="run"':'')+'><td>'+esc(x.name)+'</td><td>'+fmtT(x.started_ms)+'</td><td>'+(fmtT(x.finished_ms).slice(0,10)===fmtT(x.started_ms).slice(0,10)?fmtT(x.finished_ms).slice(11):fmtT(x.finished_ms))+'</td><td class="num">'+fmtS(x.duration_s)+'</td><td class="num">'+(x.files??'')+'</td><td class="num">'+(x.size_mb??'')+' MB</td><td>'+stateTag(x.state)+'</td><td>'+
+  (x.state==='recording'||!first?'':'<a href="/download/'+encodeURIComponent(x.group)+'.tar">Download</a>')+'</td></tr>';}).join('');}
 setInterval(poll,1000);setInterval(loadRecs,10000);poll();loadRecs();
 </script></body></html>"""
 
@@ -915,6 +970,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                             "status": rgb_status() if RGBREC.mode != "off" else {}}})
         if self.path == "/api/recordings":
             return self._send(200, recordings())
+        m = re.fullmatch(r"/logos/([a-z0-9-]+)\.(png|webp)", self.path)
+        if m and (LOGOS / (m.group(1) + "." + m.group(2))).is_file():
+            return self._send(200, (LOGOS / (m.group(1) + "." + m.group(2))).read_bytes(), "image/" + m.group(2))
         if self.path == "/frames/event":                   # the page's player: frames with their time
             return self._frames(VIEW)
         if self.path == "/frames/rgb":
