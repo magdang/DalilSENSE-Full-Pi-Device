@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""DalilSENSE Pi 5 dashboard: record the event camera and watch it live from a phone.
+"""DalilSENSE Pi 5 dashboard: record the event camera (and, if ticked, the RGB camera) and watch
+them live from a phone.
 
     python3 ~/tools/dashboard/dashboard.py          # then open http://<pi-address>:8080
 
@@ -9,12 +10,21 @@ What it does
     (newest frame only, so a slow phone never builds up delay).
   * Start / Stop: runs evtget into ~/data/<group>/ ; group = time of the Start click.
     ~/data/<group>/run.json keeps both click times (wall clock ms + monotonic ns).
+  * RGB camera (Raspberry Pi AI Camera): tools/rgbget/rgbget_pi.py shows it live and, when
+    "RGB camera" is ticked, saves images into ~/data/<group>/rgb-<group>/ during the
+    same Start..Stop. Both recorders stamp their data on the same kernel clock.
   * Status: recording time, events/s, MB/s, dropped buffers, power (under-voltage flags,
     input voltage when readable), temperature, disk space, Wi-Fi.
-  * Recordings list with one-click download (one .tar per recording).
+  * After Stop: sync-<group>/sync.csv pairs every RGB image with the event data of that moment,
+    in the Jetson dashboard's format (see pisync.py).
+  * Recordings list with one-click download (one .tar per recording). Folder names follow the
+    Jetson: ~/data/<group>/evt-<group>/, rgb-<group>/, sync-<group>/sync.csv, run.json.
+  * The page looks like the Jetson's "Wearable sensor recorder" (white), with the RGB images per
+    second and image size under "Sensor settings".
 
 Only Python's standard library + numpy + Pillow. Settings can be changed with
-environment variables (DALIL_PORT, DALIL_DATA, DALIL_EVTGET, DALIL_FORMAT, DALIL_ERC).
+environment variables (DALIL_PORT, DALIL_DATA, DALIL_EVTGET, DALIL_FORMAT, DALIL_ERC; for the
+RGB camera DALIL_RGB=0 to hide it, DALIL_RGB_SIZE, DALIL_RGB_FPS, DALIL_RGB_FORMAT, DALIL_RGB_ROTATE).
 """
 import glob
 import html
@@ -23,6 +33,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import socketserver
@@ -31,6 +42,7 @@ import sys
 import tarfile
 import threading
 import time
+import urllib.parse
 from pathlib import Path
 
 import numpy as np
@@ -42,6 +54,7 @@ PORT = int(os.environ.get("DALIL_PORT", "8080"))
 DATA = Path(os.environ.get("DALIL_DATA", HOME / "data"))
 EVTGET = os.environ.get("DALIL_EVTGET", str(HOME / "tools/evtget/evtget"))
 SETUP = os.environ.get("DALIL_SETUP", str(HOME / "rpi-sensor-drivers/rp5_setup_v4l.sh"))
+EVT_DEVICE = os.environ.get("DALIL_EVT_DEVICE", "")      # event camera's /dev/videoN; empty = find it
 FORMAT = os.environ.get("DALIL_FORMAT", "evt3")          # camera format: evt3 (default) or evt21
 ERC = int(os.environ.get("DALIL_ERC", "2000000"))        # rate cap, events/s (0 = off)
 PREVIEW = os.environ.get("DALIL_PREVIEW", "/dev/shm/dalil_evt_preview.bin")
@@ -50,9 +63,23 @@ W = H = 320
 ROTATE = int(os.environ.get("DALIL_ROTATE", "0"))      # live view rotation: 0, 90, 180 or 270 degrees
 MIRROR = os.environ.get("DALIL_MIRROR", "0") == "1"     # mirror left-right
 VIEW_FPS = 15
+# RGB camera (Raspberry Pi AI Camera), recorded by tools/rgbget/rgbget_pi.py
+RGB = os.environ.get("DALIL_RGB", "1") == "1"            # 0 = this device has no RGB camera
+RGBGET = os.environ.get("DALIL_RGBGET", str(HERE.parent / "rgbget" / "rgbget_pi.py"))
+RGB_SIZE = os.environ.get("DALIL_RGB_SIZE", "1014x760")  # saved image size, until changed on the page
+RGB_FPS = os.environ.get("DALIL_RGB_FPS", "4")           # images saved per second, until changed on the page
+RGB_SIZES = ("507x380", "1014x760", "2028x1520")         # choices on the page (all the sensor's full 4:3 view)
+SYNC_MAX_GAP_MS = int(os.environ.get("DALIL_SYNC_MAX_GAP_MS", "250"))   # as on the Jetson
+RGB_FORMAT = os.environ.get("DALIL_RGB_FORMAT", "jpg")   # jpg (default) or png (about 6x larger files)
+RGB_ROTATE = os.environ.get("DALIL_RGB_ROTATE", "0")     # 0: upright as mounted (checked on the device); 180 to turn it
+RGB_ARGS = os.environ.get("DALIL_RGB_ARGS", "")          # extra rgbget_pi options, e.g. --fake
+RGB_PREVIEW = os.environ.get("DALIL_RGB_PREVIEW", "/dev/shm/dalil_rgb_preview.jpg")
+RGB_STATUS = os.environ.get("DALIL_RGB_STATUS", "/dev/shm/dalil_rgb_status.json")
+SETTINGS = Path(os.environ.get("DALIL_SETTINGS", HOME / ".config" / "dalil" / "dashboard.json"))
 
 sys.path.insert(0, str(HERE.parent / "evtget"))
 import check_raw  # noqa: E402  (EVT2.1 / EVT3 decoders)
+import pisync     # noqa: E402  (sync.csv after each recording)
 
 DECODE = {"evt3": check_raw.decode_evt3, "evt21": check_raw.decode_evt21}[FORMAT]
 
@@ -62,6 +89,36 @@ def now_wall_ms():
 
 
 # ---------------------------------------------------------------- recorder
+EVT_DEV = {"path": EVT_DEVICE}
+
+
+def write_sync(gdir):
+    """After Stop: sync-<group>/sync.csv (which event data belongs to each RGB image); result into run.json."""
+    try:
+        info = pisync.write_sync(gdir, SYNC_MAX_GAP_MS)
+    except Exception as e:                               # never let a sync problem touch the recording
+        info = {"written": False, "note": "sync failed: %s" % e}
+    try:
+        run = json.loads((gdir / "run.json").read_text())
+        run["sync"] = info
+        (gdir / "run.json").write_text(json.dumps(run, indent=2))
+    except (OSError, ValueError):
+        pass
+
+
+def find_evt_device():
+    """The GenX320's capture node. It is /dev/video0 while it is the only camera; with the RGB camera
+    plugged in the numbers can move, so look it up the way rp5_setup_v4l.sh does. Empty = evtget's default."""
+    if EVT_DEVICE:
+        return EVT_DEVICE
+    for media in sorted(glob.glob("/dev/media*")):
+        if "genx320" in read_cmd(["media-ctl", "-d", media, "-p"], timeout=5):
+            dev = read_cmd(["media-ctl", "-d", media, "-e", "rp1-cfe-csi2_ch0"], timeout=5)
+            if dev.startswith("/dev/video"):
+                return dev
+    return ""
+
+
 class Recorder:
     """Owns the one evtget process: live-only when idle, recording when started."""
 
@@ -77,6 +134,8 @@ class Recorder:
         cmd = [EVTGET, "--set-format", FORMAT, "--preview", PREVIEW, "--status", STATUS, "-q"]
         if ERC > 0:
             cmd += ["--erc", str(ERC)]
+        if EVT_DEV["path"]:
+            cmd += ["-d", EVT_DEV["path"]]
         cmd += args
         log = open(log_path, "ab") if log_path else subprocess.DEVNULL
         return subprocess.Popen(cmd, stdout=log, stderr=log if log_path else subprocess.DEVNULL)
@@ -115,10 +174,12 @@ class Recorder:
             gdir = DATA / group
             gdir.mkdir(parents=True, exist_ok=True)
             run = {"group": group, "start_click_wall_ms": click_wall, "start_click_mono_ns": click_mono,
-                   "camera_format": FORMAT, "erc_events_per_s": ERC, "recorder": "evtget"}
+                   "camera_format": FORMAT, "erc_events_per_s": ERC, "recorder": "evtget",
+                   "rgb": RGBREC.settings() if RGBREC.will_record() else None}
             (gdir / "run.json").write_text(json.dumps(run, indent=2))
-            self.proc = self._spawn(["-o", str(gdir / "evt"), "--min-free-gb", "2"], gdir / "evtget.log")
+            self.proc = self._spawn(["-o", str(gdir / ("evt-" + group)), "--min-free-gb", "2"], gdir / "evtget.log")
             self.mode, self.group, self.started_mono, self.error = "recording", group, time.monotonic(), ""
+            RGBREC.start_recording(gdir)                 # after evtget, so the events never wait for it
             return group
 
     def stop_recording(self, reason="stop click"):
@@ -127,17 +188,20 @@ class Recorder:
                 return None
             click_wall, click_mono = now_wall_ms(), time.monotonic_ns()
             code = self._stop_proc(60)
+            rgb_code = RGBREC.stop_recording()
             gdir = DATA / self.group
             try:
                 run = json.loads((gdir / "run.json").read_text())
             except (OSError, ValueError):
                 run = {}
             run.update({"stop_click_wall_ms": click_wall, "stop_click_mono_ns": click_mono,
-                        "stop_reason": reason, "evtget_exit_code": code})
+                        "stop_reason": reason, "evtget_exit_code": code, "rgbget_exit_code": rgb_code})
             (gdir / "run.json").write_text(json.dumps(run, indent=2))
             group = self.group
             self.mode, self.group, self.started_mono = "off", None, None
         self.start_live()
+        RGBREC.start_live()
+        threading.Thread(target=write_sync, args=(gdir,), daemon=True).start()
         return group
 
     def watch(self):
@@ -156,7 +220,155 @@ class Recorder:
                 self.start_live()
 
 
+class RgbRecorder:
+    """Owns the one rgbget_pi process (RGB camera): live-only when idle, recording when ticked."""
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.proc = None
+        self.mode = "off"            # off | live | recording
+        self.error = ""
+        self.retry_at = 0.0
+        self.rec_code = None         # exit code of a recording that ended by itself
+        self.want = True             # the "RGB camera" tick box
+        self.fps, self.size = RGB_FPS, RGB_SIZE
+        try:
+            saved = json.loads(SETTINGS.read_text())
+            self.want = bool(saved.get("record_rgb", True))
+            self.fps = self._check_fps(saved.get("rgb_fps", self.fps))
+            self.size = self._check_size(saved.get("rgb_size", self.size))
+        except (OSError, ValueError, AttributeError):
+            pass
+
+    @staticmethod
+    def _check_fps(v):
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            f = 0
+        if not 1 <= f <= 30:
+            raise ValueError("images per second must be a number from 1 to 30")
+        return "%g" % f
+
+    @staticmethod
+    def _check_size(v):
+        if v not in RGB_SIZES and v != RGB_SIZE:
+            raise ValueError("image size must be one of %s" % ", ".join(RGB_SIZES))
+        return v
+
+    def public(self):
+        return {"record_rgb": self.want, "rgb_fps": float(self.fps), "rgb_size": self.size}
+
+    def change(self, want=None, fps=None, size=None):
+        """Settings from the page; raises ValueError with a sentence for the user. Restarts the live view
+        when the picture size changed."""
+        with self.lock:
+            new_fps = self._check_fps(fps) if fps not in (None, "") else self.fps
+            new_size = self._check_size(size) if size not in (None, "") else self.size
+            resized = new_size != self.size
+            self.fps, self.size = new_fps, new_size
+            if want is not None:
+                self.want = bool(want)
+            try:
+                SETTINGS.parent.mkdir(parents=True, exist_ok=True)
+                SETTINGS.write_text(json.dumps(self.public()))
+            except OSError:
+                pass
+        if resized:
+            self.start_live()
+
+    def available(self):
+        return RGB and os.path.exists(RGBGET)
+
+    def will_record(self):
+        return self.available() and self.want
+
+    def settings(self):
+        return {"recorder": "rgbget_pi", "size": self.size, "save_fps": float(self.fps), "format": RGB_FORMAT,
+                "rotate_deg": int(RGB_ROTATE)}
+
+    def _spawn(self, args, log_path=None):
+        cmd = [sys.executable, "-u", RGBGET, "--size", self.size, "--save-fps", self.fps, "--format", RGB_FORMAT,
+               "--rotate", RGB_ROTATE, "--preview", RGB_PREVIEW, "--status", RGB_STATUS] + shlex.split(RGB_ARGS) + args
+        log = open(log_path, "ab") if log_path else subprocess.DEVNULL
+        return subprocess.Popen(cmd, stdout=log, stderr=log if log_path else subprocess.DEVNULL)
+
+    def _stop_proc(self, timeout):
+        p = self.proc
+        self.proc = None
+        if p and p.poll() is None:
+            p.send_signal(signal.SIGINT)                 # rgbget_pi finishes its files cleanly
+            try:
+                p.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait()
+        return p.returncode if p else None
+
+    def start_live(self):
+        with self.lock:
+            if not self.available() or self.mode == "recording":
+                return
+            self._stop_proc(10)
+            try:
+                os.remove(RGB_STATUS)
+            except OSError:
+                pass
+            self.proc = self._spawn(["-l"])
+            self.mode = "live"
+
+    def start_recording(self, gdir):
+        with self.lock:
+            if not self.will_record():
+                return False
+            self._stop_proc(10)
+            self.proc = self._spawn(["-o", str(gdir / ("rgb-" + gdir.name)), "--min-free-gb", "2"], gdir / "rgbget.log")
+            self.mode, self.error, self.rec_code = "recording", "", None
+            return True
+
+    def stop_recording(self):
+        with self.lock:
+            if self.mode != "recording":
+                code, self.rec_code = self.rec_code, None
+                return code
+            code = self._stop_proc(30)
+            self.mode = "off"
+            return code
+
+    def stop_all(self):
+        with self.lock:
+            self._stop_proc(10)
+            self.mode = "off"
+
+    def watch(self):
+        """Bring the RGB live view back if rgbget_pi stops; say why if the camera is missing."""
+        while True:
+            time.sleep(1)
+            with self.lock:
+                p = self.proc
+                if p is not None and p.poll() is None and self.mode == "live" and self.error \
+                        and rgb_status().get("mode") == "live":
+                    self.error = ""                      # the camera is back
+                if p is not None and p.poll() is not None:
+                    self.proc = None
+                    missing = p.returncode == 4
+                    if self.mode == "recording":
+                        self.rec_code = p.returncode
+                        self.error = "RGB recording ended by itself (exit %s): see rgbget.log" % p.returncode
+                    elif missing:
+                        self.error = rgb_status().get("error") or "RGB camera not found"
+                    else:
+                        self.error = "RGB live view stopped (exit %s); restarting" % p.returncode
+                    self.mode = "off"
+                    self.retry_at = time.monotonic() + (30 if missing else 3)
+                    continue
+                retry = self.proc is None and self.mode == "off" and self.available() and time.monotonic() >= self.retry_at
+            if retry:
+                self.start_live()
+
+
 REC = Recorder()
+RGBREC = RgbRecorder()
 
 
 # ---------------------------------------------------------------- live view
@@ -210,6 +422,41 @@ class LiveView:
 
 
 VIEW = LiveView()
+
+
+class FileView:
+    """Newest JPEG that rgbget_pi keeps in a RAM file (the RGB live view)."""
+
+    def __init__(self, path):
+        self.path = path
+        self.cond = threading.Condition()
+        self.jpeg = b""
+        self.count = 0
+
+    def run(self):
+        last = None
+        while True:
+            time.sleep(0.1)
+            try:
+                st = os.stat(self.path)
+            except OSError:
+                continue
+            key = (st.st_ino, st.st_mtime_ns)
+            if key == last:
+                continue
+            last = key
+            try:
+                data = Path(self.path).read_bytes()
+            except OSError:
+                continue
+            if data[:2] != b"\xff\xd8":
+                continue
+            with self.cond:
+                self.jpeg, self.count = data, self.count + 1
+                self.cond.notify_all()
+
+
+RGBVIEW = FileView(RGB_PREVIEW)
 
 
 # ---------------------------------------------------------------- status
@@ -285,75 +532,250 @@ def evt_status():
         return {}
 
 
+def rgb_status():
+    try:
+        return json.loads(Path(RGB_STATUS).read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def read_json(path):
+    try:
+        v = json.loads(Path(path).read_text())
+        return v if isinstance(v, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def dir_stats(d):
+    n = size = 0
+    try:
+        for f in d.iterdir():
+            if f.is_file():
+                n, size = n + 1, size + f.stat().st_size
+    except OSError:
+        pass
+    return n, size
+
+
+def groups():
+    return sorted((g for g in DATA.glob("g*") if g.is_dir()), reverse=True) if DATA.exists() else []
+
+
 def recordings():
+    """One row per sensor folder (evt-<group>, rgb-<group>, sync-<group>), newest recording first."""
     out = []
-    if not DATA.exists():
-        return out
-    for g in sorted(DATA.glob("g*"), reverse=True):
-        if not g.is_dir():
-            continue
-        size = sum(f.stat().st_size for f in g.rglob("*") if f.is_file())
-        info = {"group": g.name, "size_mb": round(size / 1e6, 1)}
-        try:
-            r = json.loads((g / "evt" / "run.json").read_text())
-            info.update(duration_s=r.get("duration_s"), events=r.get("events"),
-                        dropped=(r.get("buffers_dropped_by_driver", 0) or 0) + (r.get("buffers_dropped_queue_full", 0) or 0),
-                        stop_reason=r.get("stop_reason"))
-        except (OSError, ValueError):
-            pass
-        out.append(info)
+    for g in groups():
+        run = read_json(g / "run.json")
+        active = REC.mode == "recording" and REC.group == g.name
+        start, stop = run.get("start_click_wall_ms"), run.get("stop_click_wall_ms")
+        base = {"group": g.name, "started_ms": start, "finished_ms": stop}
+        clicks_s = (stop - start) / 1000 if start and stop else None
+        for sensor in ("evt", "rgb"):
+            d = pisync.sensor_dir(g, sensor)
+            if d is None:
+                continue
+            r = read_json(d / "run.json")
+            if sensor == "rgb" and r.get("frames_saved") is not None:      # thousands of images: don't walk them
+                files, size = r["frames_saved"] + 2, (r.get("mb_written") or 0) * 1e6
+                dropped = r.get("frames_dropped_queue_full") or 0
+            elif sensor == "rgb" and active:
+                q = rgb_status()
+                files, size, dropped = q.get("saved"), (q.get("mb_written") or 0) * 1e6, q.get("dropped") or 0
+            else:
+                files, size = dir_stats(d)
+                dropped = (r.get("buffers_dropped_by_driver") or 0) + (r.get("buffers_dropped_queue_full") or 0)
+            state = "recording" if active else ("done" if r else "stopped early (no summary)")
+            if dropped:
+                state += ", %d dropped" % dropped
+            out.append(dict(base, name="%s-%s" % (sensor, g.name), duration_s=r.get("duration_s") or clicks_s,
+                            files=files, size_mb=round(size / 1e6, 1), state=state))
+        sync = run.get("sync") or {}
+        if sync.get("written"):
+            n, size = dir_stats(g / ("sync-" + g.name))
+            out.append(dict(base, name="sync-" + g.name, duration_s=None, files=n, size_mb=round(size / 1e6, 2),
+                            state="%s of %s images paired" % (sync.get("paired"), sync.get("rows"))))
     return out
 
 
 # ---------------------------------------------------------------- web
-PAGE = """<!doctype html><html><head><meta charset="utf-8">
+PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>DalilSENSE Pi</title>
+<title>DalilSENSE Pi recorder</title>
 <style>
-body{font-family:-apple-system,system-ui,sans-serif;margin:0;background:#111;color:#eee}
-header{display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding:10px 12px;background:#1c1c1e;position:sticky;top:0}
-h1{font-size:17px;margin:0 8px 0 0}
-.pill{font-size:12px;padding:3px 9px;border-radius:12px;background:#333;white-space:nowrap}
-.rec{background:#b3261e}.ok{background:#1e6b3a}.warn{background:#8a5a00}
-main{max-width:720px;margin:0 auto;padding:12px}
-#view{width:100%;max-width:640px;aspect-ratio:1;image-rendering:pixelated;background:#555;border-radius:10px;display:block;margin:0 auto}
-button{font-size:20px;padding:14px;border:0;border-radius:12px;width:100%;margin:12px 0;color:#fff;background:#1e6b3a}
-button.stop{background:#b3261e}
-#stats{font-size:14px;color:#bbb;text-align:center;min-height:20px}
-table{width:100%;border-collapse:collapse;font-size:13px;margin-top:8px}
-td,th{padding:6px 4px;border-bottom:1px solid #333;text-align:left}
-a{color:#7ab7ff}.err{color:#ff8a80;font-size:13px}
+/* same look as the Jetson's "Wearable sensor recorder" page; system fonts only, works offline */
+body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Ubuntu,"Helvetica Neue",Arial,sans-serif;
+ max-width:1100px;margin:0 auto;padding:0 1em 2em;color:#222;line-height:1.5;background:#fff}
+[hidden]{display:none!important}
+h2{font-size:1.05em;margin-top:1.5em}
+h3{font-size:.95em;color:#333;font-weight:600;margin:1em 0 .3em}
+section{margin-bottom:1.5em}
+label{display:inline-flex;gap:.4em;align-items:center}
+input,select,button{font:inherit;padding:.25em .5em;border-radius:10px}
+input,select{border:1px solid #ccc;background:#fff}
+button{cursor:pointer}button[disabled]{opacity:.5;cursor:default}
+code,#sessions td:first-child{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.9em}
+.topbar{position:sticky;top:0;z-index:10;display:flex;align-items:center;justify-content:space-between;gap:.5em 1em;
+ flex-wrap:wrap;margin:0 -1em 1em;padding:.8em 1em .7em;background:#fff;border-bottom:1px solid #e5e5e5}
+.topbar h1{font-size:1.15em;margin:0;white-space:nowrap}
+.pills{display:flex;gap:.4em;flex-wrap:wrap;justify-content:flex-end}
+.pill{font-weight:600;font-size:.82em;line-height:1.25;padding:.35em .8em;border:1px solid #ddd;border-radius:14px;
+ background:#fafafa;color:#666;white-space:nowrap}
+.pill.rec{color:#b22;border-color:#e3b3b3;background:#fdf3f3}
+.pill.live{color:#1d6fb8;border-color:#b7d2ec;background:#f2f7fc}
+.pill.warn{color:#96620a;border-color:#ead7ae;background:#fdf8ec}
+@media(max-width:640px){.topbar{padding:.6em 1em .55em}.topbar h1{width:100%;font-size:1.05em}
+ .pills{width:100%;justify-content:flex-start}.pill{font-size:.78em;padding:.3em .7em}}
+.intro{color:#666;margin:0 0 1.2em;font-size:.92em}
+.muted{color:#888}
+#control-bar{padding:.6em .8em;background:#f4f4f4;border:1px solid #ddd;border-radius:10px}
+.step{font-weight:600;color:#444;margin:0 0 .4em}
+.control-row{display:flex;flex-wrap:wrap;gap:.8em;align-items:center}
+.svc-toggle{font-weight:bold;color:#444}
+#btn-start{background:#2c6;color:#fff;border:1px solid #194;padding:.35em .9em}
+#btn-stop{background:#c44;color:#fff;border:1px solid #822;padding:.35em .9em}
+#banner{color:#c44;border:1px solid #c44;padding:.5em;border-radius:10px;margin:.6em 0 0;background:#fff}
+.feeds{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:.8em;align-items:start}
+.feed-card{margin:0;padding:.6em;border:1px solid #e3e3e3;background:#fafafa;border-radius:10px}
+.feed-card figcaption{font-weight:600;font-size:.9em;color:#444;margin-bottom:.4em}
+.feed-card img{display:block;width:100%;border:1px solid #ccc;border-radius:10px;background:#eee}
+#feed-evt{aspect-ratio:1;image-rendering:pixelated}
+#feed-rgb{aspect-ratio:4/3}
+.feed-note{font-size:.85em;color:#666;margin:.4em 0 0;min-height:1.3em}
+.st{color:#666;font-weight:normal}.st.running{color:#b22;font-weight:bold}.st.live{color:#1d6fb8;font-weight:bold}
+.feed-placeholder{color:#888;margin:0;padding:2.5em .5em;text-align:center;border:1px dashed #ccc;border-radius:10px}
+#sensor-settings>details>summary{cursor:pointer;color:#555}
+.svc-config{display:flex;flex-wrap:wrap;gap:.6em 1em;align-items:center;color:#666;margin-top:.2em}
+#set-fps{width:4.5em}
+.hint{font-size:.85em;color:#888;margin:.3em 0 0}
+table{border-collapse:collapse;width:100%}
+th,td{border-bottom:1px solid #ddd;padding:.35em .5em;text-align:left}
+th{color:#666;font-weight:normal}
+.table-wrap{overflow-x:auto}#sessions td{white-space:nowrap}
+.sessions-bar{margin:.3em 0 .6em}
+.dl-latest{display:inline-block;background:#2c6;color:#fff;border:1px solid #194;padding:.3em .8em;border-radius:10px;
+ text-decoration:none;font-size:.9em}
+.dl-latest:hover{background:#1b5}
 </style></head><body>
-<header><h1>DalilSENSE Pi</h1>
-<span id="state" class="pill">...</span><span id="power" class="pill">power ...</span>
-<span id="temp" class="pill">...</span><span id="wifi" class="pill">...</span><span id="disk" class="pill">...</span></header>
-<main>
-<img id="view" src="/stream/event" alt="event camera live view">
-<div id="stats"></div>
-<button id="btn" onclick="toggle()">Start recording</button>
-<div id="err" class="err"></div>
-<h3>Recordings</h3><table id="recs"><tr><th>recording</th><th>length</th><th>size</th><th>dropped</th><th></th></tr></table>
-</main>
+<header class="topbar"><h1>DalilSENSE Pi recorder</h1>
+<div class="pills">
+<div id="p-wifi" class="pill" title="Wi-Fi network the Pi is on, and its address there">Wi-Fi: checking&hellip;</div>
+<div id="p-power" class="pill" title="Power supply: under-voltage warnings and input voltage">Power: checking&hellip;</div>
+<div id="p-temp" class="pill" title="Processor temperature">&hellip;</div>
+<div id="p-disk" class="pill" title="Free space for recordings">&hellip;</div>
+<div id="p-state" class="pill">Checking cameras&hellip;</div>
+</div></header>
+<p class="intro">Record synchronized data from the event camera and the RGB camera, and download the recordings.</p>
+
+<h2>Record</h2>
+<section id="control-bar">
+<p class="step">Choose sensors, then press Start</p>
+<div class="control-row">
+<label class="svc-toggle" title="The event camera is always recorded"><input type="checkbox" checked disabled> Event camera</label>
+<label class="svc-toggle" id="rgb-toggle" hidden><input type="checkbox" id="sel-rgb"> RGB camera</label>
+<button id="btn-start" type="button">Start</button>
+<button id="btn-stop" type="button" disabled>Stop</button>
+<span id="rec-time" class="muted"></span>
+</div>
+<p id="banner" hidden></p>
+</section>
+
+<section id="live-views">
+<h2>Live view</h2>
+<div class="feeds">
+<figure class="feed-card">
+<figcaption>Event camera <span id="st-evt" class="st">&hellip;</span></figcaption>
+<img id="feed-evt" src="/stream/event" alt="event camera live view">
+<p id="note-evt" class="feed-note"></p>
+</figure>
+<figure class="feed-card" id="card-rgb" hidden>
+<figcaption>RGB camera <span id="st-rgb" class="st">&hellip;</span></figcaption>
+<img id="feed-rgb" alt="RGB camera live view" hidden>
+<p id="ph-rgb" class="feed-placeholder">not running</p>
+<p id="note-rgb" class="feed-note"></p>
+</figure>
+</div>
+</section>
+
+<section id="sensor-settings">
+<h2>Sensor settings</h2>
+<details>
+<summary id="set-summary">Show settings</summary>
+<div id="rgb-settings" hidden>
+<h3>RGB camera</h3>
+<form class="svc-config" onsubmit="return false">
+<label>images saved per second: <input id="set-fps" type="number" min="1" max="30" step="1"></label>
+<label>image size: <select id="set-size">
+<option value="507x380">507 &times; 380 (small files)</option>
+<option value="1014x760">1014 &times; 760 (default)</option>
+<option value="2028x1520">2028 &times; 1520 (most detail, large files)</option>
+</select></label>
+<span id="set-msg" class="muted"></span>
+</form>
+<p class="hint">The camera itself always runs at 30 frames per second; this sets how many of them are saved (1 to 30). A change applies to the next recording and cannot be made while recording.</p>
+</div>
+<h3>Event camera</h3>
+<p class="hint">The event camera has no frames per second: it reports every brightness change as it happens, up to <span id="erc">&hellip;</span> events per second. After each recording, <code>sync.csv</code> lists for every RGB image the event data recorded at that moment.</p>
+</details>
+</section>
+
+<section>
+<h2>Recordings</h2>
+<p class="intro">Each sensor's data from one Start is stored as its own row (evt-&hellip;, rgb-&hellip;, sync-&hellip;); rows from the same Start share the same time and download together.</p>
+<div class="sessions-bar"><a id="dl-latest" class="dl-latest" href="/download/latest.tar" hidden>&#x2B07; download latest run</a></div>
+<div class="table-wrap">
+<table id="sessions"><thead><tr><th>recording</th><th>started</th><th>finished</th><th>duration</th><th>files</th><th>size</th><th>state</th><th></th></tr></thead><tbody></tbody></table>
+</div>
+<p id="sessions-empty" class="muted" hidden>no recordings yet</p>
+</section>
+
 <script>
-let recording=false;
-async function toggle(){document.getElementById('btn').disabled=true;
- await fetch(recording?'/api/stop':'/api/start',{method:'POST'});document.getElementById('btn').disabled=false;poll();loadRecs();}
-function fmtS(s){if(s==null)return'';s=Math.round(s);return Math.floor(s/60)+':'+String(s%60).padStart(2,'0');}
-async function poll(){try{const s=await (await fetch('/api/status')).json();recording=s.mode==='recording';
- const st=document.getElementById('state');st.textContent=recording?('REC '+fmtS(s.elapsed_s)):(s.mode==='live'?'live, not recording':'camera off');st.className='pill '+(recording?'rec':'ok');
- const b=document.getElementById('btn');b.textContent=recording?'Stop recording':'Start recording';b.className=recording?'stop':'';
- const p=s.power;const pe=document.getElementById('power');
- pe.textContent=p.readable?('power '+(p.input_volts?p.input_volts.toFixed(2)+' V ':'')+(p.flags.length?p.flags.join(', '):'ok')):'power: unknown';
- pe.className='pill '+(!p.readable?'warn':(p.flags.some(f=>f.includes('now'))?'rec':(p.flags.length?'warn':'ok')));
- document.getElementById('temp').textContent=s.sys.temp_c!=null?s.sys.temp_c.toFixed(0)+' °C':'';
- document.getElementById('wifi').textContent=(s.sys.wifi||'wifi?')+' '+s.sys.ip;
- document.getElementById('disk').textContent=s.sys.disk_free_gb+' GB free';
- const e=s.evt;document.getElementById('stats').textContent=e.events_per_s!=null?
-  ((e.events_per_s/1e6).toFixed(2)+' M events/s · '+(recording?(e.mb_per_s.toFixed(1)+' MB/s · '+e.mb_written.toFixed(0)+' MB · dropped '+(e.dropped+e.queue_full)):e.format)):'waiting for the camera...';
- document.getElementById('err').textContent=s.error||'';}catch(x){document.getElementById('state').textContent='no connection';}}
-async function loadRecs(){const r=await (await fetch('/api/recordings')).json();const t=document.getElementById('recs');
- t.innerHTML='<tr><th>recording</th><th>length</th><th>size</th><th>dropped</th><th></th></tr>'+r.map(x=>
- '<tr><td>'+x.group+'</td><td>'+fmtS(x.duration_s)+'</td><td>'+x.size_mb+' MB</td><td>'+(x.dropped??'')+'</td><td><a href="/download/'+x.group+'.tar">download</a></td></tr>').join('');}
+const $=id=>document.getElementById(id);let recording=false,lastSet='';
+function esc(t){return String(t??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
+function fmtS(s){if(s==null)return'';s=Math.round(s);const h=Math.floor(s/3600),m=Math.floor(s%3600/60);
+ return (h?h+':'+String(m).padStart(2,'0'):m)+':'+String(s%60).padStart(2,'0');}
+function fmtT(ms){if(!ms)return'';const d=new Date(ms),p=n=>String(n).padStart(2,'0');
+ return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate())+' '+p(d.getHours())+':'+p(d.getMinutes())+':'+p(d.getSeconds());}
+function pill(id,text,cls){const e=$(id);e.textContent=text;e.className='pill'+(cls?' '+cls:'');}
+function stat(id,text,cls){const e=$(id);e.textContent=text;e.className='st'+(cls?' '+cls:'');}
+async function post(u){try{return await fetch(u,{method:'POST'});}catch(x){return {ok:false,json:async()=>({})};}}
+$('btn-start').onclick=async()=>{$('btn-start').disabled=true;await post('/api/start');await poll();loadRecs();};
+$('btn-stop').onclick=async()=>{$('btn-stop').disabled=true;pill('p-state','Stopping…','warn');await post('/api/stop');await poll();loadRecs();setTimeout(loadRecs,4000);};
+async function saveSettings(){const q=new URLSearchParams({record_rgb:$('sel-rgb').checked?1:0,rgb_fps:$('set-fps').value,rgb_size:$('set-size').value});
+ const r=await post('/api/settings?'+q);let m='saved';if(!r.ok){m='not saved';try{m=(await r.json()).error||m;}catch(x){}}
+ $('set-msg').textContent=m;lastSet='';poll();}
+['sel-rgb','set-fps','set-size'].forEach(i=>$(i).onchange=saveSettings);
+function showSettings(s,rgbOk){const key=JSON.stringify(s)+rgbOk+recording;if(key===lastSet)return;lastSet=key;
+ $('sel-rgb').checked=s.record_rgb&&rgbOk;$('sel-rgb').disabled=recording||!rgbOk;
+ $('set-fps').value=s.rgb_fps;$('set-size').value=s.rgb_size;$('set-fps').disabled=$('set-size').disabled=recording;
+ $('set-summary').textContent=rgbOk?('Show settings (RGB: '+s.rgb_fps+' images/s at '+s.rgb_size.replace('x',' × ')+')'):'Show settings';}
+async function poll(){let s;try{s=await (await fetch('/api/status')).json();}catch(x){pill('p-state','No connection','warn');return;}
+ recording=s.mode==='recording';const r=s.rgb,e=s.evt||{},q=r.status||{};
+ pill('p-state',recording?('Recording '+fmtS(s.elapsed_s)):(s.mode==='live'?'Ready':'Event camera off'),recording?'rec':(s.mode==='live'?'live':'warn'));
+ const p=s.power;pill('p-power',p.readable?('Power: '+(p.input_volts?p.input_volts.toFixed(2)+' V ':'')+(p.flags.length?p.flags.join(', '):'ok')):'Power: unknown',
+  !p.readable?'warn':(p.flags.some(f=>f.includes('now'))?'rec':(p.flags.length?'warn':'')));
+ pill('p-temp',s.sys.temp_c!=null?s.sys.temp_c.toFixed(0)+' °C':'temp ?',s.sys.temp_c>=80?'warn':'');
+ pill('p-wifi','Wi-Fi: '+(s.sys.wifi||'?')+(s.sys.ip?' · '+s.sys.ip:''),s.sys.wifi?'':'warn');
+ pill('p-disk',s.sys.disk_free_gb+' GB free',s.sys.disk_free_gb<5?'warn':'');
+ $('btn-start').disabled=recording;$('btn-stop').disabled=!recording;
+ $('rec-time').textContent=recording?('recording '+s.group):'';
+ const errs=[s.error,r.available&&r.mode!=='off'?r.error:''].filter(Boolean);$('banner').hidden=!errs.length;$('banner').textContent=errs.join(' · ');
+ stat('st-evt',recording?'recording':(s.mode==='live'?'live':'off'),recording?'running':(s.mode==='live'?'live':''));
+ $('note-evt').textContent=e.events_per_s!=null?((e.events_per_s/1e6).toFixed(2)+' M events/s'+(recording?(' · '+e.mb_per_s.toFixed(1)+' MB/s · '+e.mb_written.toFixed(0)+' MB · dropped '+(e.dropped+e.queue_full)):(' · '+e.format))):'waiting for the camera…';
+ $('card-rgb').hidden=$('rgb-toggle').hidden=$('rgb-settings').hidden=!r.available;
+ if(r.available){const on=r.mode!=='off',im=$('feed-rgb');im.hidden=!on;$('ph-rgb').hidden=on;
+  if(on&&!im.getAttribute('src'))im.src='/stream/rgb?'+Date.now();if(!on&&im.getAttribute('src'))im.removeAttribute('src');
+  if(q.size)im.style.aspectRatio=q.size[0]+'/'+q.size[1];
+  stat('st-rgb',r.mode==='recording'?'recording':(r.mode==='live'?(recording?'live, not recorded':'live'):'off'),r.mode==='recording'?'running':(r.mode==='live'?'live':''));
+  const exp=q.exposure_ms!=null?' · exposure '+q.exposure_ms.toFixed(1)+' ms':'';
+  $('note-rgb').textContent=r.mode==='recording'?((q.saved??0)+' images · '+(q.save_fps??'')+'/s · '+(q.mb_written??0).toFixed(0)+' MB · dropped '+(q.dropped??0)+exp):
+   (r.mode==='live'?((q.size?q.size[0]+' × '+q.size[1]:'')+exp):'');
+  $('ph-rgb').textContent=r.error||'not running';}
+ showSettings(s.settings,r.available);$('erc').textContent=s.erc>0?(s.erc/1e6)+' million':'an unlimited number of';}
+async function loadRecs(){let r;try{r=await (await fetch('/api/recordings')).json();}catch(x){return;}
+ $('sessions-empty').hidden=r.length>0;$('dl-latest').hidden=!r.some(x=>x.state!=='recording');
+ $('sessions').querySelector('tbody').innerHTML=r.map(x=>'<tr><td>'+esc(x.name)+'</td><td>'+fmtT(x.started_ms)+'</td><td>'+fmtT(x.finished_ms)+'</td><td>'+fmtS(x.duration_s)+'</td><td>'+(x.files??'')+'</td><td>'+(x.size_mb??'')+' MB</td><td>'+esc(x.state)+'</td><td>'+
+  (x.state==='recording'?'':'<a href="/download/'+encodeURIComponent(x.group)+'.tar">download run</a>')+'</td></tr>').join('');}
 setInterval(poll,1000);setInterval(loadRecs,10000);poll();loadRecs();
 </script></body></html>"""
 
@@ -383,12 +805,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
             el = time.monotonic() - REC.started_mono if REC.started_mono else None
             return self._send(200, {"mode": REC.mode, "group": REC.group, "elapsed_s": el, "error": REC.error,
                                     "evt": evt_status(), "power": power_status(), "sys": system_status(),
-                                    "events_in_view": VIEW.events_in_view})
+                                    "events_in_view": VIEW.events_in_view,
+                                    "settings": RGBREC.public(), "erc": ERC,
+                                    "rgb": {"available": RGBREC.available(), "want": RGBREC.want, "mode": RGBREC.mode,
+                                            "error": RGBREC.error,
+                                            "status": rgb_status() if RGBREC.mode != "off" else {}}})
         if self.path == "/api/recordings":
             return self._send(200, recordings())
         if self.path == "/stream/event":
-            return self._stream()
-        m = re.fullmatch(r"/download/(g[0-9T]+)\.tar", self.path)
+            return self._stream(VIEW)
+        if self.path.split("?")[0] == "/stream/rgb":
+            return self._stream(RGBVIEW)
+        if self.path == "/download/latest.tar":
+            done = [g.name for g in groups() if not (REC.mode == "recording" and REC.group == g.name)]
+            return self._download(done[0]) if done else self._send(404, {"error": "no recordings yet"})
+        m = re.fullmatch(r"/download/(g[0-9T]+Z?)\.tar", self.path)
         if m:
             return self._download(m.group(1))
         return self._send(404, {"error": "not found"})
@@ -398,9 +829,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._send(200, {"group": REC.start_recording()})
         if self.path == "/api/stop":
             return self._send(200, {"group": REC.stop_recording()})
+        url = urllib.parse.urlsplit(self.path)
+        if url.path == "/api/settings":
+            if REC.mode == "recording":
+                return self._send(409, {"error": "stop the recording first"})
+            q = {k: v[0] for k, v in urllib.parse.parse_qs(url.query).items()}
+            try:
+                RGBREC.change(want=(q["record_rgb"] == "1") if "record_rgb" in q else None,
+                              fps=q.get("rgb_fps"), size=q.get("rgb_size"))
+            except ValueError as e:
+                return self._send(400, {"error": str(e)})
+            return self._send(200, RGBREC.public())
         return self._send(404, {"error": "not found"})
 
-    def _stream(self):
+    def _stream(self, view):
         self.send_response(200)
         self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=f")
         self.send_header("Cache-Control", "no-store")
@@ -409,9 +851,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         seen = 0
         try:
             while True:
-                with VIEW.cond:                       # wait for a newer frame; never queue old ones
-                    VIEW.cond.wait_for(lambda: VIEW.count != seen, timeout=2.0)
-                    jpg, seen = VIEW.jpeg, VIEW.count
+                with view.cond:                       # wait for a newer frame; never queue old ones
+                    view.cond.wait_for(lambda: view.count != seen, timeout=2.0)
+                    jpg, seen = view.jpeg, view.count
+                if not jpg:
+                    continue
                 self.wfile.write(b"--f\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n" % len(jpg))
                 self.wfile.write(jpg + b"\r\n")
                 self.wfile.flush()
@@ -445,18 +889,24 @@ def main():
     DATA.mkdir(parents=True, exist_ok=True)
     if os.path.exists(SETUP):
         subprocess.run([SETUP], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+    EVT_DEV["path"] = find_evt_device()
     threading.Thread(target=VIEW.run, daemon=True).start()
     threading.Thread(target=REC.watch, daemon=True).start()
+    threading.Thread(target=RGBVIEW.run, daemon=True).start()
+    threading.Thread(target=RGBREC.watch, daemon=True).start()
     REC.start_live()
+    RGBREC.start_live()
 
     def shutdown(*_):
         REC.stop_recording(reason="dashboard stopped")
         REC._stop_proc(5)
+        RGBREC.stop_all()
         os._exit(0)
 
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)
-    print("DalilSENSE dashboard on port %d (data in %s, camera format %s)" % (PORT, DATA, FORMAT), flush=True)
+    print("DalilSENSE dashboard on port %d (data in %s, event camera %s format %s, RGB camera %s)" % (
+        PORT, DATA, EVT_DEV["path"] or "/dev/video0 (default)", FORMAT, ("%s at %s images/s" % (RGBREC.size, RGBREC.fps)) if RGBREC.available() else "off"), flush=True)
     Server(("0.0.0.0", PORT), Handler).serve_forever()
 
 

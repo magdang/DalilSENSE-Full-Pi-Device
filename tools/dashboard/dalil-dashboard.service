@@ -1,5 +1,5 @@
 [Unit]
-Description=DalilSENSE Pi dashboard (event camera recording + live view, port 80)
+Description=DalilSENSE Pi dashboard (event + RGB camera recording and live view, port 80)
 After=network-online.target
 Wants=network-online.target
 
