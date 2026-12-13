@@ -5,8 +5,10 @@
     python3 rgbget_pi.py -o ~/data/test/rgb      # record until Ctrl-C (or SIGTERM)
     python3 rgbget_pi.py --fake -o /tmp/rgb      # no camera needed: test pattern (for the Mac)
 
-It is the Pi counterpart of the Jetson's `rgbget` and keeps its file names. The camera runs at
---fps (30) so exposures stay short; --save-fps (4) images per second go to disk.
+It is the Pi counterpart of the Jetson's `rgbget` and keeps its file names. The camera runs fast
+(--fps, at most 30) so exposures stay short; --save-fps (4) images per second go to disk. The camera
+rate actually used is the largest whole multiple of --save-fps that is not above --fps (28 for 4),
+so every N-th frame is saved and the images are evenly spaced (250 ms apart for 4).
 
 Output in the folder
   rgb_capture_<sensor-id>_<index>_<unix-ms>.jpg   one image; <unix-ms> = wall clock of that frame
@@ -69,6 +71,15 @@ def encode(img, fmt, quality):
     else:
         Image.fromarray(img).save(out, "JPEG", quality=quality)
     return out.getvalue()
+
+
+def camera_fps(fps, save_fps):
+    """The camera rate actually used: the largest whole multiple of save_fps that is not above fps.
+
+    Then every N-th frame is saved and the images are evenly spaced: 30 and 4 give 28, every 7th frame,
+    250 ms apart. With the camera at 30, 4 images/s would need every 7.5th frame; the recorder took every
+    8th instead and saved 3.75 images/s (measured on the device, 2026-12-13)."""
+    return save_fps * max(1, int(fps / save_fps + 1e-6))
 
 
 # ---------------------------------------------------------------- cameras
@@ -195,7 +206,8 @@ def parse_args():
     p.add_argument("-l", "--live", action="store_true", help="live only: no files")
     p.add_argument("-o", "--out", help="folder to record into")
     p.add_argument("--size", default="1014x760", help="saved image size WxH (default 1014x760 = half of the sensor's 2028x1520 mode)")
-    p.add_argument("--fps", type=float, default=30.0, help="camera rate (default 30)")
+    p.add_argument("--fps", type=float, default=30.0,
+                   help="highest camera rate (default 30); the rate used is the largest whole multiple of --save-fps below or at it")
     p.add_argument("--save-fps", type=float, default=4.0, help="images per second written to disk (default 4)")
     p.add_argument("--format", choices=["jpg", "png"], default="jpg")
     p.add_argument("--quality", type=int, default=90, help="JPEG quality (default 90)")
@@ -219,6 +231,7 @@ def parse_args():
         p.error("--size must look like 1014x760")
     if not 0 < a.save_fps <= a.fps:
         p.error("--save-fps must be between 0 and --fps")
+    a.fps_asked, a.fps = a.fps, camera_fps(a.fps, a.save_fps)
     return a
 
 
@@ -260,15 +273,20 @@ def main():
     exposure_us = gain = None
     reason = "stopped (signal)"
     t_stat, n_stat, b_stat, fps_now, mbps = time.monotonic(), 0, 0, 0.0, 0.0
-    print("rgbget_pi: %s, %dx%d, camera %.0f fps, %s" % (
+    print("rgbget_pi: %s, %dx%d, camera %.3g fps, %s" % (
         cam.model, a.size[0], a.size[1], a.fps,
         ("saving %.3g images/s as %s to %s" % (a.save_fps, a.format, out)) if recording else "live only"), flush=True)
+    if abs(a.fps - a.fps_asked) > 1e-9:
+        print("rgbget_pi: note: camera at %.3g fps, not %.3g: a whole multiple of %.3g images/s (every %d-th frame saved)" % (
+            a.fps, a.fps_asked, a.save_fps, round(a.fps / a.save_fps)), flush=True)
     for note in cam.notes:
         print("rgbget_pi: note: %s" % note, flush=True)
 
     def want(md):
         ts = md.get("SensorTimestamp") or boot_ns()
         st["ts"] = ts
+        # save_ns is N whole frames (camera_fps), so this limit sits half a frame before the N-th frame:
+        # the N-th frame after the last saved one is taken, whatever the jitter in the timestamps.
         st["save"] = recording and (st["last_saved"] is None or ts - st["last_saved"] >= save_ns - frame_ns / 2)
         st["prev"] = bool(a.preview) and time.monotonic() - st["last_prev"] >= 1.0 / a.preview_fps
         return st["save"] or st["prev"]
@@ -325,7 +343,8 @@ def main():
             reason = "write error: %s" % writer.error
         stop_wall_ms = int(time.time() * 1000)
         run = {"recorder": "rgbget_pi", "camera": cam.model, "fake": a.fake, "size": list(a.size),
-               "sensor_mode": cam.sensor, "capture_fps": a.fps, "save_fps": a.save_fps, "format": a.format,
+               "sensor_mode": cam.sensor, "capture_fps": a.fps, "capture_fps_asked": a.fps_asked,
+               "save_fps": a.save_fps, "format": a.format,
                "jpeg_quality": a.quality if a.format == "jpg" else None, "rotate_deg": a.rotate,
                "exposure_mode": a.exposure, "sensor_id": a.sensor_id, "notes": cam.notes,
                "frames_captured": captured, "frames_saved": writer.saved, "frames_dropped_queue_full": dropped,
