@@ -39,7 +39,7 @@ if __name__ == "__main__":
                    ("AI Camera pedestal", pick["AI Camera"], (100, -90))])
     body = bp.build()
     frame = bp.frame_in_place()
-    render([(body, BODY_RGB), (frame, FRAME_RGB), (head, HEAD_RGB)], 122, 24, OUT / "11_case_with_head.png",
+    render([(body, BODY_RGB), (frame, FRAME_RGB), (head, HEAD_RGB)], 58, 24, OUT / "11_case_with_head.png",
            "Pi 5 case + middle frame + sensor head (assembled)")
-    render([(body, BODY_RGB), (up(frame, 40), FRAME_RGB), (up(head, 90), HEAD_RGB)], 122, 24,
+    render([(body, BODY_RGB), (up(frame, 40), FRAME_RGB), (up(head, 90), HEAD_RGB)], 58, 24,
            OUT / "12_exploded_with_head.png", "Exploded: body, middle frame, sensor head (4 x M3 through the corners)")

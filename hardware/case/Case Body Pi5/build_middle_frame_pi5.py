@@ -17,6 +17,11 @@ cables rise straight up from the Pi's two camera connectors (kept clear in
 build_case_body_pi5.py) and run under the deck to the slots. The Pi end of each
 cable is the narrow 22-pin "Mini" end.
 
+2026-12-11: the body was corrected (the Pi had been modelled mirrored) and made 10 mm deeper for the
+AI HAT+ 2. The frame did NOT change: the body's rim, clip windows and tab notches are the same, and the
+frame never depended on which way round the Pi sits. With the sensor head, both camera cables go up
+through the deck window; the two side slots are now on the microSD side and are optional.
+
 Run: python build_middle_frame_pi5.py   (needs: pip install manifold3d numpy)
 """
 import sys

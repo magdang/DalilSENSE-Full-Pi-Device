@@ -1,6 +1,6 @@
 """
-Second prototype - case BODY for a Raspberry Pi 5 (bare board, passive heatsink,
-powered by a USB-C power bank outside the case).
+Second prototype - case BODY for a Raspberry Pi 5 with the Raspberry Pi AI HAT+ 2 stacked on top
+(pi5_model.WITH_AI_HAT), powered by a USB-C power bank outside the case.
 
 Follows Case Body V4 and keeps the V3/V4 RIM exactly as it is (same outline,
 same snap-clip windows, same tab notches), so the middle frame and the top
@@ -12,18 +12,18 @@ harness prongs beside its window; the back wall is the top. The sensor head is s
 turned 180 deg relative to the case, so it stays upright (IMU end up, GenX320 under the drum).
 
 What is different from V4
-  1. No UPS / batteries: the body is 40.4 mm tall (V4: 70, V3: 30.6). The board
-     still sits 30.8 mm below the rim, like the Jetson in V4, so the 4-pin sensor
-     plug on the GPIO header and its wires fit under the frame.
-  2. The board sits on four printed posts (5 mm). M2.5 screws come in from
-     outside through the floor (heads recessed), through the board, into an
-     M2.5 nut on top: M2.5 x 10 or x 12, the usual Pi screws.
-  3. Openings (the board's power-button edge is against the -X wall):
+  1. No UPS / batteries: the body is 50.4 mm tall with the AI HAT+ 2 (40.4 without; V4: 70,
+     V3: 30.6). The board sits 40.8 mm below the rim: Pi, 16 mm spacers, HAT with its heatsink,
+     and the sensor plug on the stacking header's pins, all under the frame.
+  2. The board sits on four printed posts (5 mm). M2.5 x 12 screws come in from
+     outside through the floor (heads recessed), through the board, into the HAT's
+     16 mm spacers (or into an M2.5 nut when there is no HAT).
+  3. Openings (the board's microSD / power-button edge is against the +X wall;
+     corrected 2026-12-11: the first version had the board mirrored, see pi5_model.py):
        USB-C power + 2 micro-HDMI   -> port wall (+Z, the BOTTOM when worn), one window
-       power button, LEDs, microSD  -> -X wall, flared finger window (where V4 had
-                                       the UPS switch); a groove inside the wall
-                                       lets the board go in with the card fitted
-       2 x USB + Ethernet           -> +X wall, one window (the ports sit 16 mm in
+       power button, LEDs, microSD  -> +X wall, flared finger window; a groove inside
+                                       the wall lets the board go in with the card fitted
+       2 x USB + Ethernet           -> -X wall, one window (the ports sit 16 mm in
                                        from the wall, so the plug bodies reach in)
   4. Camera cables (GenX320 + RGB): the space above both camera connectors is kept
      free up to the frame, and the middle frame has a ribbon slot for each
@@ -32,7 +32,7 @@ What is different from V4
      the back wall (the top), so warm air rises through the case.
 
 Assembly (from the top): lower the Pi straight down onto the posts with the
-power-button edge against the -X wall (the microSD card slides down its groove),
+microSD / power-button edge against the +X wall (the microSD card slides down its groove),
 fit the four screws from underneath and the nuts on top. Plug the camera
 cables in, lead them up to the slots, then clip the middle frame on.
 
@@ -51,10 +51,11 @@ sys.path.insert(0, str(HERE.parent / "Case Body V3"))
 import build_case_body as v3          # noqa: E402  (rim geometry, clip windows, STL helpers)
 import pi5_model as pm                # noqa: E402
 
-OUT = HERE / "Case Body Pi5.stl"
-OUT_PRINT = HERE / "Case Body Pi5 - print ready.stl"
-OUT_BOARD = HERE / "Board simulation (Pi 5).stl"
-OUT_TEST = HERE / "Fit test Pi5 - print ready.stl"
+# "v2": the first files (2026-12-10) had the Pi mirrored and no room for the AI HAT+ 2. Do not print those.
+OUT = HERE / "Case Body Pi5 v2.stl"
+OUT_PRINT = HERE / "Case Body Pi5 v2 - print ready.stl"
+OUT_BOARD = HERE / "Board simulation (Pi 5 + AI HAT+ 2).stl"
+OUT_TEST = HERE / "Fit test Pi5 v2 (full outline) - print ready.stl"
 
 # ----------------------------- PARAMETERS ------------------------------------
 Y_CUT = 53.0                 # V3 geometry is kept above this (rim, clip windows, tab notches)
@@ -77,15 +78,23 @@ PORT_WIN_BX = (3.5, 46.5)                 # along the board edge
 PORT_WIN_H = (-4.0, 9.0)                  # height above the PCB top (USB-C body ~12 x 6.5, HDMI ~11 x 7)
 PORT_WIN_CORNER = 2.5                     # chamfered top corners
 
-# -X wall: finger window for the power button, the LEDs and the microSD card
+# +X wall: finger window for the power button, the LEDs and the microSD card
 SIDE_WIN_BY = (9.0, 37.0)                 # along the board edge: LEDs 11.6, button 16..20.7, card 22.5..33.5
 SIDE_WIN_H = (-5.0, 6.5)                  # above the PCB top (card is under the board)
 SIDE_WIN_CORNER = 3.0
-SIDE_FLARE = 3.0                          # 45 deg flare on the outside (the -X wall is 5.15 mm thick)
-SD_GROOVE_DEPTH = 2.2                     # inside the -X wall, rim -> card: the card sticks out 1.8 mm
-SD_GROOVE_BY = (21.5, 34.5)
+SIDE_FLARE = 3.0                          # 45 deg flare on the outside (the +X wall is 4.9 mm thick)
+SD_WALL_OUT_X = 62.0                      # outer face of the +X wall (outline X -53..62)
+USB_WALL_OUT_X = -53.0                    # outer face of the -X wall
+SD_GROOVE_DEPTH = 2.2                     # inside the +X wall, rim -> card: the card sticks out 1.8 mm
+SD_GROOVE_BY = (21.5, 37.5)               # also the room for the AI HAT's PCIe ribbon loop (24.6..35.3)
 
-# +X wall: USB / Ethernet window
+# fit test (a low tray with the whole outline; see fit_test)
+FIT_H = 5.5                               # walls cut this far above the PCB top (plugs still go in)
+FIT_BACK_Z = 39.5                         # behind this the case has no openings: floor outline only
+FIT_BAND = 5.0                            # floor kept inside the walls
+FIT_STRIP = 8.0                           # floor strips through the posts
+
+# -X wall: USB / Ethernet window
 USB_WINDOW = True
 USB_WIN_BY = (1.0, 55.0)
 USB_WIN_H = (-2.0, 17.4)                  # ports are 16 mm tall; top edge is a ~45 mm bridge
@@ -99,8 +108,9 @@ PRONG_HOLE_D = 5.3
 PRONG_REACH = 20.0
 PRONG_PAD = 9.0
 PRONG_WALL = "port"                      # "port": ports face down when worn; "back": as V4 (ports up)
-MOUNT_X = -1.0 if PRONG_WALL == "port" else 3.0   # built on the back wall, then turned onto the port wall:
-                                         # lands at X = 2 * BODY_CX - MOUNT_X = 10, right of the USB-C/HDMI window
+MOUNT_X = 9.75 if PRONG_WALL == "port" else 3.0   # built on the back wall, then turned onto the port wall:
+                                         # lands at X = 2 * BODY_CX - MOUNT_X = -0.75, between the USB-C/HDMI
+                                         # window and the Ethernet corner (56.85 mm from the microSD edge)
 MOUNT_BLOCK_W = 24.0
 MOUNT_BLOCK_H = 22.0
 MOUNT_BLOCK_Z1 = 15.4                     # same depth as V4; the board starts at Z ~38
@@ -117,7 +127,7 @@ VENT_W = 3.5
 VENT_Y = (56.0, FLOOR_IN_Y - 2.5)
 VENT_BACK_X = np.arange(-38.0, 48.1, 9.5)
 VENT_SIDE_Z = np.arange(14.0, 86.1, 9.0)
-VENT_PORT_X = np.arange(5.0, 50.1, 9.0)   # beside the camera connectors, right of the port window
+VENT_PORT_X = np.arange(-40.75, 4.26, 9.0)   # beside the camera connectors / Ethernet, clear of the port window
 # ------------------------------------------------------------------------------
 
 box = v3.box
@@ -150,7 +160,7 @@ def cyl_y(d, y0, y1, x, z, seg=48):
 
 
 def bx_x(bx):
-    return pm.X0 + bx
+    return pm.X0 - bx
 
 
 def by_z(by):
@@ -236,24 +246,25 @@ def build():
     body -= box(v3.INNER_X_MIN, v3.INNER_X_MAX, v3.RIM_Y - 1, FLOOR_IN_Y, 94.0, INNER_Z_PORT)
 
     # ---- port wall window: USB-C + micro-HDMI ----
-    body -= chamfered(bx_x(PORT_WIN_BX[0]), bx_x(PORT_WIN_BX[1]), h_y(PORT_WIN_H[1]), h_y(PORT_WIN_H[0]),
+    body -= chamfered(bx_x(PORT_WIN_BX[1]), bx_x(PORT_WIN_BX[0]), h_y(PORT_WIN_H[1]), h_y(PORT_WIN_H[0]),
                       93.5, v3.PORT_WALL_OUT_Z + 1, PORT_WIN_CORNER, "x")
 
-    # ---- -X wall: power button / LED / microSD finger window, flared outside ----
-    xo = -53.0                                                      # outer face of the -X wall
+    # ---- +X wall: power button / LED / microSD finger window, flared outside ----
+    xo = SD_WALL_OUT_X                                              # outer face of the +X wall
     z0, z1 = by_z(SIDE_WIN_BY[1]), by_z(SIDE_WIN_BY[0])
     yt, yb = h_y(SIDE_WIN_H[1]), h_y(SIDE_WIN_H[0])
     c, f = SIDE_WIN_CORNER, SIDE_FLARE
-    body -= chamfered(xo - 1, v3.INNER_X_MIN + 0.01, yt, yb, z0, z1, c, "z")
-    body -= m3.Manifold.batch_hull([chamfered(xo - 0.02, xo - 0.01, yt - f, yb + f, z0 - f, z1 + f, c, "z"),
-                                    chamfered(xo + f, xo + f + 0.01, yt, yb, z0, z1, c, "z")])
+    body -= chamfered(v3.INNER_X_MAX - 0.01, xo + 1, yt, yb, z0, z1, c, "z")
+    body -= m3.Manifold.batch_hull([chamfered(xo + 0.01, xo + 0.02, yt - f, yb + f, z0 - f, z1 + f, c, "z"),
+                                    chamfered(xo - f - 0.01, xo - f, yt, yb, z0, z1, c, "z")])
     # groove for the microSD card, from the rim down to the window
-    body -= box(v3.INNER_X_MIN - SD_GROOVE_DEPTH, v3.INNER_X_MIN + 0.01, v3.RIM_Y - 1, yt + 0.01,
+    # (down past the window's chamfered top corner, so the AI HAT's PCIe ribbon loop has the same room all the way)
+    body -= box(v3.INNER_X_MAX - 0.01, v3.INNER_X_MAX + SD_GROOVE_DEPTH, v3.RIM_Y - 1, yt + c + 0.01,
                 by_z(SD_GROOVE_BY[1]), by_z(SD_GROOVE_BY[0]))
 
-    # ---- +X wall: USB / Ethernet window ----
+    # ---- -X wall: USB / Ethernet window ----
     if USB_WINDOW:
-        body -= chamfered(v3.INNER_X_MAX - 0.01, 70, h_y(USB_WIN_H[1]), h_y(USB_WIN_H[0]),
+        body -= chamfered(-70, v3.INNER_X_MIN + 0.01, h_y(USB_WIN_H[1]), h_y(USB_WIN_H[0]),
                           by_z(USB_WIN_BY[1]), by_z(USB_WIN_BY[0]), USB_WIN_CORNER, "z")
 
     # ---- vents ----
@@ -268,10 +279,10 @@ def build():
             continue                                                # the prongs' pad is here
         body -= box(x - hw, x + hw, y0, h_y(PORT_WIN_H[0]) - 1.0, INNER_Z_PORT - EMBED, v3.PORT_WALL_OUT_Z + 1)
     for z in VENT_SIDE_Z:
-        if z + hw < z0 - f - 2.0:                                   # -X wall, clear of the finger window
-            body -= box(-54, v3.INNER_X_MIN + EMBED, y0, y1, z - hw, z + hw)
-        if not USB_WINDOW or z + hw < by_z(USB_WIN_BY[1]) - 2.0:    # +X wall, clear of the USB window
+        if z + hw < z0 - f - 2.0:                                   # +X wall, clear of the finger window
             body -= box(v3.INNER_X_MAX - EMBED, 63, y0, y1, z - hw, z + hw)
+        if not USB_WINDOW or z + hw < by_z(USB_WIN_BY[1]) - 2.0:    # -X wall, clear of the USB window
+            body -= box(-54, v3.INNER_X_MIN + EMBED, y0, y1, z - hw, z + hw)
 
     # ---- floor: posts, screw holes, recessed heads ----
     for x, z in pm.hole_xz():
@@ -310,15 +321,24 @@ def print_ready(solid):
 
 
 def fit_test(body):
-    """Quick test print, cut out of the real body: the floor with all four posts, the -X wall up to
-    the top of the finger window and the port-wall window corner. Checks the screw holes, the button /
-    microSD window and the USB-C / HDMI window on the real board before the full print."""
+    """Quick test print: the bottom of the REAL body as a low tray with the WHOLE 115 x 100 mm outline,
+    so the Pi is seen sitting inside the full case. All four posts; the three walls with openings
+    (USB-C / HDMI, button / microSD, USB / Ethernet) cut FIT_H above the board, so every plug can be
+    tried; the plain back part is floor only; the floor is opened between strips to print fast.
+    The rim that the middle frame clips onto is 30 mm higher and is not part of this test."""
     bottom = FLOOR_OUT_Y + 1
-    low = box(-200, 200, h_y(PORT_WIN_H[1]) - 1.5, bottom, -200, 300)
-    test = body ^ low ^ box(-200, 22.0, -200, 300, 30.0, 300)       # -X half, port half (posts are at Z 41.6 / 90.6)
-    xs = sorted({x for x, _ in pm.hole_xz()})
-    zs = sorted({z for _, z in pm.hole_xz()})
-    test -= box(xs[0] + 6, xs[1] - 6, FLOOR_IN_Y - 1, bottom, zs[0] + 6, zs[1] - 6)   # open floor
+    test = body ^ box(-200, 200, h_y(FIT_H), bottom, -200, 300)
+    test -= box(-200, 200, -200, FLOOR_IN_Y, -200, FIT_BACK_Z)                       # back part: floor only
+    test -= box(-200, 200, -200, 300, v3.PORT_WALL_OUT_Z, 300)                       # no harness prongs (already tried)
+    xi0, xi1 = v3.INNER_X_MIN + FIT_BAND, v3.INNER_X_MAX - FIT_BAND
+    zi0, zi1 = INNER_Z_BACK + FIT_BAND, INNER_Z_PORT - FIT_BAND
+    hole = box(xi0, xi1, FLOOR_IN_Y - 1, bottom, zi0, zi1)
+    half = FIT_STRIP / 2
+    for x in sorted({x for x, _ in pm.hole_xz()}):
+        hole -= box(x - half, x + half, -200, 300, -200, 300)
+    for z in sorted({z for _, z in pm.hole_xz()}):
+        hole -= box(-200, 200, -200, 300, z - half, z + half)
+    test -= hole
     assert test.status() == m3.Error.NoError and len(test.decompose()) == 1
     return test
 
@@ -354,9 +374,12 @@ def check_fit(body, frame, verbose=True):
         print(f"camera-cable zones vs board/body/frame: {res['cables_vs_board']:.2f} / {res['cables_vs_body']:.2f} / "
               f"{res['cables_vs_frame']:.2f} mm3 (all must be 0: nothing blocks the cables)")
         print(f"smallest gap board-body {res['gap_board_body']:.2f} mm, board-frame {res['gap_board_frame']:.2f} mm")
-        for n in ("pcb", "usb_c", "hdmi_0", "power_button", "microsd_card", "ethernet", "usb_upper",
-                  "heatsink_fin", "sensor_wires", "csi_0", "csi_1", "port_pins"):
-            print(f"   {n:15s} nearest case surface {res['gaps'][n]:.2f} mm")
+        names = ["pcb", "usb_c", "hdmi_0", "power_button", "microsd_card", "ethernet", "usb_upper",
+                 "heatsink_fin", "sensor_wires", "csi_0", "csi_1", "port_pins"]
+        names += [n for n in ("hat_pcb", "hat_heatsink", "hat_push_pin", "hat_gpio_pins", "pcie_ribbon") if n in res["gaps"]]
+        frame_gap = {n: s.min_gap(frame, 40.0) for n, s in by_name.items()}
+        for n in names:
+            print(f"   {n:15s} nearest case surface {res['gaps'][n]:.2f} mm, nearest frame surface {frame_gap[n]:.2f} mm")
     return res
 
 
@@ -402,8 +425,9 @@ if __name__ == "__main__":
           f"inner depth rim->floor {FLOOR_IN_Y - v3.RIM_Y:.1f} mm")
     print(f"volume {body.volume()/1000:.1f} cm3 (~{body.volume()/1000*1.27*0.6:.0f} g in PETG at typical infill)")
     print("floor screw holes (X, Z):", [(round(x, 1), round(z, 1)) for x, z in pm.hole_xz()])
-    print(f"screws: plastic under the board {FLOOR_T - CBORE_DEPTH + pm.POST_H:.1f} mm + PCB {pm.PCB_T} + nut 2.0 "
-          f"-> M2.5 x 10 (flush) or x 12")
+    print(f"screws: plastic under the board {FLOOR_T - CBORE_DEPTH + pm.POST_H:.1f} mm + PCB {pm.PCB_T} "
+          + ("-> M2.5 x 12 from below into the AI HAT's 16 mm spacers" if pm.WITH_AI_HAT
+             else "+ nut 2.0 -> M2.5 x 10 (flush) or x 12"))
     check_fit(body, frame)
     check_frame(body, frame)
     check_insertion(body)
