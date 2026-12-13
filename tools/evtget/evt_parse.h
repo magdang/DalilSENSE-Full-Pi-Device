@@ -41,4 +41,23 @@ typedef struct {
 
 void evt_scan(evt_format_t f, const uint8_t *buf, size_t len, evt_scan_t *out);
 
+/* A picture of the events, for a live view. One byte per pixel: EVT_VIEW_NONE where nothing
+ * happened, EVT_VIEW_ON where the brightness went up, EVT_VIEW_OFF where it went down (the last
+ * event at a pixel wins). Feed it the valid data of each camera buffer, in order: an EVT3 row
+ * address or vector can carry over from one buffer to the next, so that state is kept here. */
+#define EVT_VIEW_NONE 128
+#define EVT_VIEW_ON 255
+#define EVT_VIEW_OFF 0
+
+typedef struct {
+    uint8_t *pix;       /* width * height bytes, owned by the caller */
+    int width, height;
+    uint64_t events;    /* events painted since the last evt_view_clear() */
+    int y, x, pol;      /* EVT3 state: current row (-1 = not known yet), next vector column, vector polarity */
+} evt_view_t;
+
+void evt_view_init(evt_view_t *v, uint8_t *pix, int width, int height);   /* also clears the picture */
+void evt_view_clear(evt_view_t *v);                                       /* start a new picture; keeps the EVT3 state */
+void evt_view_paint(evt_view_t *v, evt_format_t f, const uint8_t *buf, size_t len);
+
 #endif

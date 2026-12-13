@@ -75,6 +75,61 @@ int main(void) {
         CHECK(s.events == 4, "evt3 events %llu, want 4", (unsigned long long)s.events);
         CHECK(s.last_time_us == 3 * 4096 + 7, "evt3 time %lld, want %d", (long long)s.last_time_us, 3 * 4096 + 7);
     }
+    /* live picture, EVT3: the same frame gives 4 dots; the row and the vector carry over to the next buffer */
+    {
+        static uint8_t pix[320 * 320];
+        evt_view_t view;
+        evt_view_init(&view, pix, 320, 320);
+        CHECK(pix[0] == EVT_VIEW_NONE && pix[320 * 320 - 1] == EVT_VIEW_NONE, "evt3 view not cleared");
+        evt_view_paint(&view, EVT_FMT_EVT3, buf, 12);
+        CHECK(view.events == 4, "evt3 view events %llu, want 4", (unsigned long long)view.events);
+        CHECK(pix[100 * 320 + 50] == EVT_VIEW_ON, "evt3 view: single ON pixel (50,100) is %d", pix[100 * 320 + 50]);
+        CHECK(pix[100 * 320 + 60] == EVT_VIEW_OFF && pix[100 * 320 + 61] == EVT_VIEW_OFF && pix[100 * 320 + 62] == EVT_VIEW_OFF,
+              "evt3 view: vector pixels 60..62 of row 100");
+        CHECK(pix[100 * 320 + 63] == EVT_VIEW_NONE, "evt3 view: pixel 63 of row 100 painted");
+        uint8_t more[8];
+        put16(more + 0, 0x5000 | 0x081);          /* VECT_8, next buffer: columns 72 and 79 (60 + 12 + 0 / + 7), still row 100, OFF */
+        put16(more + 2, 0x0000 | 319);            /* row 319 */
+        put16(more + 4, 0x2000 | 0x800 | 319);    /* ON at (319,319) */
+        put16(more + 6, 0x2000 | 0x800 | 320);    /* column 320 does not exist: ignored */
+        evt_view_paint(&view, EVT_FMT_EVT3, more, sizeof more);
+        CHECK(pix[100 * 320 + 72] == EVT_VIEW_OFF && pix[100 * 320 + 79] == EVT_VIEW_OFF, "evt3 view: vector did not carry over");
+        CHECK(pix[319 * 320 + 319] == EVT_VIEW_ON, "evt3 view: corner pixel");
+        CHECK(view.events == 7, "evt3 view events %llu, want 7", (unsigned long long)view.events);
+        put16(more + 0, 0x2000 | 50);             /* OFF at (50, row 319): the last event at a pixel wins */
+        put16(more + 2, 0x2000 | 0x800 | 50);     /* then ON at the same pixel */
+        evt_view_paint(&view, EVT_FMT_EVT3, more, 4);
+        CHECK(pix[319 * 320 + 50] == EVT_VIEW_ON, "evt3 view: last event should win");
+        evt_view_clear(&view);
+        CHECK(view.events == 0 && pix[100 * 320 + 50] == EVT_VIEW_NONE, "evt3 view: clear");
+        put16(more + 0, 0x2000 | 0x800 | 7);      /* the row (319) is still known after a clear */
+        evt_view_paint(&view, EVT_FMT_EVT3, more, 2);
+        CHECK(pix[319 * 320 + 7] == EVT_VIEW_ON, "evt3 view: row lost by clear");
+
+        /* a picture that starts before any row address: nothing is painted until the row is known */
+        evt_view_init(&view, pix, 320, 320);
+        put16(more + 0, 0x2000 | 0x800 | 5);
+        evt_view_paint(&view, EVT_FMT_EVT3, more, 2);
+        CHECK(view.events == 0, "evt3 view: painted without a row");
+
+        /* EVT21: pixels 64 and 66 of row 10 ON, pixel 288 + 31 = 319 of row 319 OFF */
+        uint8_t b21[16];
+        put64(b21 + 0, w21(1, 64, 10, 0x5));
+        put64(b21 + 8, w21(0, 288, 319, 0x80000000u));
+        evt_view_init(&view, pix, 320, 320);
+        evt_view_paint(&view, EVT_FMT_EVT21, b21, sizeof b21);
+        CHECK(view.events == 3, "evt21 view events %llu, want 3", (unsigned long long)view.events);
+        CHECK(pix[10 * 320 + 64] == EVT_VIEW_ON && pix[10 * 320 + 66] == EVT_VIEW_ON && pix[10 * 320 + 65] == EVT_VIEW_NONE, "evt21 view: row 10");
+        CHECK(pix[319 * 320 + 319] == EVT_VIEW_OFF, "evt21 view: corner pixel");
+
+        /* EVT2: ON at (5,6), OFF at (300,2) */
+        uint8_t b2[8];
+        put32(b2 + 0, (1u << 28) | (5u << 11) | 6);
+        put32(b2 + 4, (0u << 28) | (300u << 11) | 2);
+        evt_view_init(&view, pix, 320, 320);
+        evt_view_paint(&view, EVT_FMT_EVT2, b2, sizeof b2);
+        CHECK(view.events == 2 && pix[6 * 320 + 5] == EVT_VIEW_ON && pix[2 * 320 + 300] == EVT_VIEW_OFF, "evt2 view");
+    }
     /* no marker: whole buffer, rounded to words */
     {
         size_t v = evt_valid_length(EVT_FMT_EVT21, buf, 20);

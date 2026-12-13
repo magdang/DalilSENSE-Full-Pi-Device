@@ -21,7 +21,9 @@ Time: every frame carries libcamera's SensorTimestamp (kernel time of the frame'
 RGB images and events are paired by plain arithmetic. `wall_ms` is the same instant as Unix ms.
 
 While running it also writes (for the dashboard)
-  --preview FILE   newest image, small JPEG, replaced a few times per second
+  --preview FILE   newest image as a small JPEG, replaced at every camera frame (--preview-fps caps
+                   it). Its first JPEG comment is "t_mono_ns=<the frame's time on CLOCK_MONOTONIC>",
+                   so the live view can show the images evenly spaced and in step with the events.
   --status FILE    JSON: mode, capture fps, images saved, dropped, MB written, exposure
 
 Exit code: 0 clean; 3 images were dropped (disk too slow); 4 no camera / picamera2 missing.
@@ -62,6 +64,12 @@ def atomic_write(path, data):
     with open(tmp, "wb") as f:
         f.write(data)
     os.replace(tmp, path)
+
+
+def with_time(jpeg, mono_ns):
+    """The JPEG with the frame's time as its first comment (still a normal JPEG for every reader)."""
+    note = b"t_mono_ns=%d" % mono_ns
+    return jpeg[:2] + b"\xff\xfe" + (len(note) + 2).to_bytes(2, "big") + note + jpeg[2:]
 
 
 def encode(img, fmt, quality):
@@ -216,7 +224,8 @@ def parse_args():
     p.add_argument("--camera", default="auto", help="libcamera camera number, or auto (the imx500 if present)")
     p.add_argument("--sensor-id", type=int, default=0, help="number used in the file names (default 0)")
     p.add_argument("--preview", help="file for the newest small JPEG")
-    p.add_argument("--preview-fps", type=float, default=5.0)
+    p.add_argument("--preview-fps", type=float, default=30.0,
+                   help="most preview images per second (default 30 = every camera frame)")
     p.add_argument("--preview-width", type=int, default=507)
     p.add_argument("--status", help="file for the status JSON")
     p.add_argument("--min-free-gb", type=float, default=2.0, help="stop recording below this much free disk")
@@ -267,7 +276,8 @@ def main():
     start_wall_ms = int(time.time() * 1000)
     save_ns, frame_ns = 1e9 / a.save_fps, 1e9 / a.fps
     step = max(1, -(-a.size[0] // max(a.preview_width, 1)))        # keep every step-th pixel for the preview
-    st = {"last_saved": None, "last_prev": 0.0, "save": False, "prev": False, "ts": 0}
+    prev_ns = 1e9 / max(a.preview_fps, 0.1)
+    st = {"last_saved": None, "last_prev": None, "save": False, "prev": False, "ts": 0}
     captured = dropped = idx = 0
     first = last = None
     exposure_us = gain = None
@@ -288,7 +298,8 @@ def main():
         # save_ns is N whole frames (camera_fps), so this limit sits half a frame before the N-th frame:
         # the N-th frame after the last saved one is taken, whatever the jitter in the timestamps.
         st["save"] = recording and (st["last_saved"] is None or ts - st["last_saved"] >= save_ns - frame_ns / 2)
-        st["prev"] = bool(a.preview) and time.monotonic() - st["last_prev"] >= 1.0 / a.preview_fps
+        # the same rule for the preview: with --preview-fps at or above the camera rate, every frame
+        st["prev"] = bool(a.preview) and (st["last_prev"] is None or ts - st["last_prev"] >= prev_ns - frame_ns / 2)
         return st["save"] or st["prev"]
 
     try:
@@ -311,9 +322,10 @@ def main():
                 except queue.Full:
                     dropped += 1
             if st["prev"] and img is not None:
-                st["last_prev"] = time.monotonic()
+                st["last_prev"] = ts
                 try:
-                    atomic_write(a.preview, encode(np.ascontiguousarray(img[::step, ::step]), "jpg", 70))
+                    small = encode(np.ascontiguousarray(img[::step, ::step]), "jpg", 70)
+                    atomic_write(a.preview, with_time(small, ts - boot_minus_mono))
                 except OSError:
                     pass
             now = time.monotonic()

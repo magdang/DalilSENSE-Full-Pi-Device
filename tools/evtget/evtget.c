@@ -8,8 +8,18 @@
  * A separate writer thread does the disk writes, so a slow SD card never stalls capture.
  *
  *   evtget -o DIR [-s SECONDS] [-d /dev/video0] [-f auto|evt21|evt3|evt2] [--set-format evt3]
- *          [--preview /dev/shm/evtget_latest.bin] [--min-free-gb 2] [--ring-mb 256] [-q]
- *   evtget -l --preview /dev/shm/evtget_latest.bin      # live only, nothing saved
+ *          [--view /dev/shm/evtget_view.bin] [--preview /dev/shm/evtget_latest.bin]
+ *          [--min-free-gb 2] [--ring-mb 256] [-q]
+ *   evtget -l --view /dev/shm/evtget_view.bin           # live only, nothing saved
+ *
+ * Live view, two ways (both replace a small file, best kept in RAM under /dev/shm):
+ *   --view FILE      a picture of the events, 30 times a second (--view-fps). 32-byte header, then
+ *                    width * height bytes: 128 no event, 255 brightness up, 0 brightness down.
+ *                    Header, little-endian: "EVV1", u16 width, u16 height, u64 mono_ns (time of the
+ *                    newest camera buffer in the picture, CLOCK_MONOTONIC), u32 events in the
+ *                    picture, u32 picture number, 8 bytes zero. The dashboard shows these.
+ *   --preview FILE   the raw event data since the last update, about 15 times a second; the reader
+ *                    decodes it (evt_live.py does).
  *
  * Needs the camera's capture path set up first (Prophesee's rp5_setup_v4l.sh).
  * Build: make      Test the parser anywhere: make test
@@ -35,7 +45,9 @@
 
 #include "evt_parse.h"
 
-#define EVTGET_VERSION "0.1"
+#define EVTGET_VERSION "0.2"
+#define SENSOR_W 320
+#define SENSOR_H 320
 #define MAX_BUFS 32
 #define INDEX_CAP 65536
 
@@ -62,6 +74,28 @@ static void json_str(FILE *f, const char *s) {
         if ((unsigned char)*s >= 0x20) fputc(*s, f);
     }
     fputc('"', f);
+}
+
+/* Write v as n little-endian bytes. */
+static void put_le(uint8_t *p, uint64_t v, int n) {
+    for (int i = 0; i < n; i++) p[i] = (uint8_t)(v >> (8 * i));
+}
+
+/* Replace the --view file with the picture: written under a temporary name, then renamed, so a
+ * reader always finds a whole picture. Returns 0, or -1 if the file could not be written. */
+static int write_view(const char *path, const char *tmp, const evt_view_t *v, int64_t mono_ns, uint32_t number) {
+    uint8_t h[32] = {'E', 'V', 'V', '1'};
+    put_le(h + 4, (uint64_t)v->width, 2);
+    put_le(h + 6, (uint64_t)v->height, 2);
+    put_le(h + 8, (uint64_t)mono_ns, 8);
+    put_le(h + 16, v->events > 0xFFFFFFFFu ? 0xFFFFFFFFu : v->events, 4);
+    put_le(h + 20, number, 4);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) return -1;
+    size_t px = (size_t)v->width * (size_t)v->height;
+    int ok = fwrite(h, 1, sizeof h, f) == sizeof h && fwrite(v->pix, 1, px, f) == px;
+    ok = fclose(f) == 0 && ok;
+    return ok && rename(tmp, path) == 0 ? 0 : -1;
 }
 
 /* mkdir -p: create the folder and any missing parents. */
@@ -265,15 +299,18 @@ static void *writer_main(void *arg) {
 /* ------------------------------------------------------------------ main */
 static void usage(const char *argv0) {
     fprintf(stderr,
-            "usage: %s -o DIR [options]   |   %s -l --preview FILE\n"
+            "usage: %s -o DIR [options]   |   %s -l --view FILE\n"
             "  -o DIR             output folder (created)\n"
             "  -s SECONDS         stop after this many seconds (default: until Ctrl+C / SIGTERM)\n"
             "  -d DEVICE          capture device (default /dev/video0)\n"
             "  -f FMT             auto|evt21|evt3|evt2: format of the data (auto = read the camera)\n"
             "  --set-format FMT   switch the camera to evt21|evt3|evt2 before streaming\n"
+            "  --view FILE        live view: 30 times/s, write a picture of the events since the last one to FILE\n"
+            "                     (e.g. /dev/shm/...; 32-byte header + 320x320 bytes, see the top of evtget.c)\n"
+            "  --view-fps N       pictures per second for --view (default 30, 1 to 120)\n"
             "  --preview FILE     ~15 times/s, write all event data since the last update to FILE (e.g. /dev/shm/...)\n"
             "  --status FILE      once a second, write a small JSON status to FILE (for the dashboard)\n"
-            "  -l                 live only: save nothing (use with --preview)\n"
+            "  -l                 live only: save nothing (use with --view or --preview)\n"
             "  --min-free-gb N    stop cleanly when free space drops below N GB (default 2)\n"
             "  --ring-mb N        write queue size (default 256)\n"
             "  --no-header        events.raw without the text header\n"
@@ -286,7 +323,8 @@ static void usage(const char *argv0) {
 
 int main(int argc, char **argv) {
     const char *dev = "/dev/video0", *outdir = NULL, *preview = NULL, *fmt_arg = "auto", *set_fmt = NULL, *status_path = NULL;
-    double seconds = 0, min_free_gb = 2.0;
+    const char *view_path = NULL;
+    double seconds = 0, min_free_gb = 2.0, view_fps = 30.0;
     int live_only = 0, quiet = 0, header = 1, nbufs = 8;
     size_t ring_mb = 256;
     const char *ctrls[32];
@@ -298,7 +336,8 @@ int main(int argc, char **argv) {
         {"min-free-gb", required_argument, 0, 3}, {"ring-mb", required_argument, 0, 4},
         {"no-header", no_argument, 0, 5},        {"buffers", required_argument, 0, 6},
         {"ctrl", required_argument, 0, 7},        {"erc", required_argument, 0, 8},
-        {"status", required_argument, 0, 9},
+        {"status", required_argument, 0, 9},     {"view", required_argument, 0, 10},
+        {"view-fps", required_argument, 0, 11},
         {"help", no_argument, 0, 'h'},           {0, 0, 0, 0}};
     int c;
     while ((c = getopt_long(argc, argv, "o:s:d:f:lqHw:h", longopts, NULL)) != -1) {
@@ -319,11 +358,14 @@ int main(int argc, char **argv) {
         case 7: if (nctrls < 32) ctrls[nctrls++] = optarg; break;
         case 8: erc_req = atoll(optarg); break;
         case 9: status_path = optarg; break;
+        case 10: view_path = optarg; break;
+        case 11: view_fps = atof(optarg); break;
         default: usage(argv[0]); return c == 'h' ? 0 : 2;
         }
     }
     if (!live_only && !outdir) { usage(argv[0]); return 2; }
     if (nbufs < 2 || nbufs > MAX_BUFS) nbufs = 8;
+    if (!(view_fps >= 1 && view_fps <= 120)) { fprintf(stderr, "error: --view-fps must be between 1 and 120\n"); return 2; }
     if (ring_mb < 16) ring_mb = 16;
 
     /* --- camera format: set it (optional) and find out what it is --- */
@@ -474,6 +516,18 @@ int main(int argc, char **argv) {
     size_t pv_len = 0;
     int64_t last_status_file = start_mono;
     uint64_t ev_at_last_status = 0, pay_at_last_status = 0;
+    /* view: paint every buffer's events into one picture; write it and start a new one view_fps times a second */
+    char view_tmp[1100];
+    evt_view_t view = {0};
+    const int64_t view_period = (int64_t)(1e9 / view_fps);
+    int64_t next_view = 0;
+    uint32_t view_number = 0;
+    if (view_path) {
+        snprintf(view_tmp, sizeof view_tmp, "%s.tmp", view_path);
+        uint8_t *px = malloc((size_t)SENSOR_W * SENSOR_H);
+        if (!px) { fprintf(stderr, "error: out of memory for the live view\n"); return 1; }
+        evt_view_init(&view, px, SENSOR_W, SENSOR_H);
+    }
 
     while (!g_stop) {
         int64_t now = now_ns(CLOCK_MONOTONIC);
@@ -549,6 +603,16 @@ int main(int argc, char **argv) {
             }
             pv_len = 0;
             last_preview = mono_after;
+        }
+        if (view.pix) {
+            evt_view_paint(&view, fmt, data, valid);
+            if (mono_after >= next_view) {
+                write_view(view_path, view_tmp, &view, buf_ns, view_number++);
+                evt_view_clear(&view);
+                /* keep to the timetable, so the average rate is exact; start again after a pause */
+                next_view += view_period;
+                if (next_view <= mono_after) next_view = mono_after + view_period;
+            }
         }
         frames++;
         events += s.events;

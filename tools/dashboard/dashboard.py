@@ -5,9 +5,12 @@ them live from a phone.
     python3 ~/tools/dashboard/dashboard.py          # then open http://<pi-address>:8080
 
 What it does
-  * Live view of the GenX320 (works also while recording): evtget writes all event data
-    of the last ~66 ms to a RAM file; this server decodes it and sends small JPEGs
-    (newest frame only, so a slow phone never builds up delay).
+  * Live view of both cameras, about 30 frames a second (works also while recording). evtget paints
+    a picture of the events 30 times a second into a RAM file (--view); rgbget_pi puts a small JPEG
+    of every camera frame into another. This server waits for each new file and sends it on with
+    the time the camera took it (newest frame only, so a slow phone never builds up delay). The
+    page draws the frames on a steady clock, a moment behind, so uneven Wi-Fi does not show and
+    both views stay in step.
   * Start / Stop: runs evtget into ~/data/<group>/ ; group = time of the Start click.
     ~/data/<group>/run.json keeps both click times (wall clock ms + monotonic ns).
   * RGB camera (Raspberry Pi AI Camera): tools/rgbget/rgbget_pi.py shows it live and, when
@@ -23,9 +26,10 @@ What it does
     second and image size under "Sensor settings".
 
 Only Python's standard library + numpy + Pillow. Settings can be changed with
-environment variables (DALIL_PORT, DALIL_DATA, DALIL_EVTGET, DALIL_FORMAT, DALIL_ERC; for the
+environment variables (DALIL_PORT, DALIL_DATA, DALIL_EVTGET, DALIL_FORMAT, DALIL_ERC, DALIL_VIEW_FPS; for the
 RGB camera DALIL_RGB=0 to hide it, DALIL_RGB_SIZE, DALIL_RGB_FPS, DALIL_RGB_FORMAT, DALIL_RGB_ROTATE).
 """
+import ctypes
 import glob
 import html
 import http.server
@@ -33,10 +37,13 @@ import io
 import json
 import os
 import re
+import select
 import shlex
 import shutil
 import signal
+import socket
 import socketserver
+import struct
 import subprocess
 import sys
 import tarfile
@@ -57,12 +64,12 @@ SETUP = os.environ.get("DALIL_SETUP", str(HOME / "rpi-sensor-drivers/rp5_setup_v
 EVT_DEVICE = os.environ.get("DALIL_EVT_DEVICE", "")      # event camera's /dev/videoN; empty = find it
 FORMAT = os.environ.get("DALIL_FORMAT", "evt3")          # camera format: evt3 (default) or evt21
 ERC = int(os.environ.get("DALIL_ERC", "2000000"))        # rate cap, events/s (0 = off)
-PREVIEW = os.environ.get("DALIL_PREVIEW", "/dev/shm/dalil_evt_preview.bin")
+EVT_VIEW = os.environ.get("DALIL_EVT_VIEW", "/dev/shm/dalil_evt_view.bin")   # evtget's picture of the events
 STATUS = os.environ.get("DALIL_STATUS", "/dev/shm/dalil_evt_status.json")
 W = H = 320
 ROTATE = int(os.environ.get("DALIL_ROTATE", "0"))      # live view rotation: 0, 90, 180 or 270 degrees
 MIRROR = os.environ.get("DALIL_MIRROR", "0") == "1"     # mirror left-right
-VIEW_FPS = 15
+VIEW_FPS = os.environ.get("DALIL_VIEW_FPS", "30")       # event pictures per second in the live view
 # RGB camera (Raspberry Pi AI Camera), recorded by tools/rgbget/rgbget_pi.py
 RGB = os.environ.get("DALIL_RGB", "1") == "1"            # 0 = this device has no RGB camera
 RGBGET = os.environ.get("DALIL_RGBGET", str(HERE.parent / "rgbget" / "rgbget_pi.py"))
@@ -77,11 +84,7 @@ RGB_PREVIEW = os.environ.get("DALIL_RGB_PREVIEW", "/dev/shm/dalil_rgb_preview.jp
 RGB_STATUS = os.environ.get("DALIL_RGB_STATUS", "/dev/shm/dalil_rgb_status.json")
 SETTINGS = Path(os.environ.get("DALIL_SETTINGS", HOME / ".config" / "dalil" / "dashboard.json"))
 
-sys.path.insert(0, str(HERE.parent / "evtget"))
-import check_raw  # noqa: E402  (EVT2.1 / EVT3 decoders)
 import pisync     # noqa: E402  (sync.csv after each recording)
-
-DECODE = {"evt3": check_raw.decode_evt3, "evt21": check_raw.decode_evt21}[FORMAT]
 
 
 def now_wall_ms():
@@ -90,6 +93,17 @@ def now_wall_ms():
 
 # ---------------------------------------------------------------- recorder
 EVT_DEV = {"path": EVT_DEVICE}
+EVT_PAINTS = {"ok": True}        # False: this evtget has no --view (built before the dashboard was updated)
+VIEW_OFF_NOTE = "Event live view is off: evtget is older than this dashboard. Rebuild it: cd ~/tools/evtget && make"
+
+
+def evtget_paints():
+    """True if this evtget can paint the live picture (--view). Recording never depends on it."""
+    try:
+        r = subprocess.run([EVTGET, "--help"], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return "--view" in r.stdout + r.stderr
 
 
 def write_sync(gdir):
@@ -131,7 +145,9 @@ class Recorder:
         self.error = ""
 
     def _spawn(self, args, log_path=None):
-        cmd = [EVTGET, "--set-format", FORMAT, "--preview", PREVIEW, "--status", STATUS, "-q"]
+        cmd = [EVTGET, "--set-format", FORMAT, "--status", STATUS, "-q"]
+        if EVT_PAINTS["ok"]:
+            cmd += ["--view", EVT_VIEW, "--view-fps", VIEW_FPS]
         if ERC > 0:
             cmd += ["--erc", str(ERC)]
         if EVT_DEV["path"]:
@@ -372,43 +388,97 @@ RGBREC = RgbRecorder()
 
 
 # ---------------------------------------------------------------- live view
-class LiveView:
+class FileWatch:
+    """Waits for a file that its writer replaces by renaming a finished temporary file onto it.
+    On Linux the kernel reports each rename (inotify): nothing is polled and a new frame is picked up
+    at once. Elsewhere (the Mac, for tests) the file is checked every 4 ms."""
+    IN_MOVED_TO = 0x80
+
+    def __init__(self, path):
+        self.path = str(path)
+        self.name = os.fsencode(os.path.basename(self.path))
+        self.key = None
+        self.fd = -1
+        try:
+            libc = ctypes.CDLL(None, use_errno=True)
+            fd = libc.inotify_init1(os.O_CLOEXEC)
+            if fd >= 0 and libc.inotify_add_watch(fd, os.fsencode(os.path.dirname(self.path) or "."), self.IN_MOVED_TO) >= 0:
+                self.fd = fd
+            elif fd >= 0:
+                os.close(fd)
+        except (OSError, AttributeError):
+            pass
+
+    def _wait(self, timeout):
+        """Return when the file was renamed into place, or after `timeout` seconds."""
+        if self.fd < 0:
+            time.sleep(0.004)
+            return
+        end = time.monotonic() + timeout
+        while True:
+            left = end - time.monotonic()
+            if left <= 0 or not select.select([self.fd], [], [], left)[0]:
+                return
+            buf, i, mine = os.read(self.fd, 4096), 0, False
+            while i + 16 <= len(buf):                    # struct inotify_event: wd, mask, cookie, len, name[len]
+                n = struct.unpack_from("I", buf, i + 12)[0]
+                mine = mine or buf[i + 16:i + 16 + n].rstrip(b"\0") == self.name
+                i += 16 + n
+            if mine:
+                return
+
+    def read(self):
+        """Wait for the file to be replaced and return its bytes; None if it did not change (after a
+        second at most, so a missed report cannot stall the view)."""
+        self._wait(1.0)
+        try:
+            st = os.stat(self.path)
+            key = (st.st_ino, st.st_mtime_ns)
+            if key == self.key:
+                return None
+            self.key = key
+            with open(self.path, "rb") as f:
+                return f.read()
+        except OSError:
+            return None
+
+
+class View:
+    """The newest frame of one live view: a JPEG and the time the camera took it (seconds on the Pi's
+    CLOCK_MONOTONIC, the clock of both recorders). Stream handlers wait on `cond` for the next one."""
+
     def __init__(self):
         self.cond = threading.Condition()
         self.jpeg = b""
+        self.t = 0.0
         self.count = 0
+
+    def put(self, jpeg, t):
+        with self.cond:
+            self.jpeg, self.t, self.count = jpeg, t, self.count + 1
+            self.cond.notify_all()
+
+
+class EventView(View):
+    """Event camera. evtget paints the picture (--view: 32-byte header, then one byte per pixel) and replaces
+    a RAM file VIEW_FPS times a second; here it is only turned (ROTATE, MIRROR) and made into a JPEG."""
+
+    def __init__(self):
+        super().__init__()
         self.events_in_view = 0
 
     def run(self):
-        last = None
-        blank = self._encode(np.full((H, W), 128, np.uint8))
-        with self.cond:
-            self.jpeg, self.count = blank, 1
-            self.cond.notify_all()
+        self.put(self._encode(np.full((H, W), 128, np.uint8)), time.monotonic())
+        watch = FileWatch(EVT_VIEW)
         while True:
-            time.sleep(1.0 / VIEW_FPS)
-            try:
-                st = os.stat(PREVIEW)
-            except OSError:
+            data = watch.read()
+            if not data or len(data) < 32 or data[:4] != b"EVV1":
                 continue
-            key = (st.st_ino, st.st_mtime_ns)
-            if key == last:
+            w, h, mono_ns, events = struct.unpack_from("<HHQI", data, 4)
+            if not w * h or len(data) < 32 + w * h:
                 continue
-            last = key
-            try:
-                data = Path(PREVIEW).read_bytes()
-                x, y, p, _ = DECODE(data)
-            except Exception:                      # partial or odd chunk: skip it
-                continue
-            ok = (x >= 0) & (x < W) & (y >= 0) & (y < H)
-            x, y, p = x[ok], y[ok], p[ok]
-            img = np.full((H, W), 128, np.uint8)
-            img[y[p == 1], x[p == 1]] = 255
-            img[y[p == 0], x[p == 0]] = 0
-            jpg = self._encode(img)
-            with self.cond:
-                self.jpeg, self.count, self.events_in_view = jpg, self.count + 1, int(ok.sum())
-                self.cond.notify_all()
+            self.events_in_view = events
+            self.put(self._encode(np.frombuffer(data, np.uint8, w * h, 32).reshape(h, w)), mono_ns / 1e9)
 
     @staticmethod
     def _encode(img):
@@ -421,42 +491,28 @@ class LiveView:
         return out.getvalue()
 
 
-VIEW = LiveView()
+VIEW = EventView()
 
 
-class FileView:
-    """Newest JPEG that rgbget_pi keeps in a RAM file (the RGB live view)."""
+class RgbView(View):
+    """RGB camera. rgbget_pi replaces a small JPEG in a RAM file at every camera frame; the frame's time is in
+    the JPEG's first comment ("t_mono_ns=...")."""
 
     def __init__(self, path):
+        super().__init__()
         self.path = path
-        self.cond = threading.Condition()
-        self.jpeg = b""
-        self.count = 0
 
     def run(self):
-        last = None
+        watch = FileWatch(self.path)
         while True:
-            time.sleep(0.1)
-            try:
-                st = os.stat(self.path)
-            except OSError:
+            data = watch.read()
+            if not data or data[:2] != b"\xff\xd8":
                 continue
-            key = (st.st_ino, st.st_mtime_ns)
-            if key == last:
-                continue
-            last = key
-            try:
-                data = Path(self.path).read_bytes()
-            except OSError:
-                continue
-            if data[:2] != b"\xff\xd8":
-                continue
-            with self.cond:
-                self.jpeg, self.count = data, self.count + 1
-                self.cond.notify_all()
+            m = re.match(rb"\xff\xd8\xff\xfe..t_mono_ns=(\d+)", data[:64], re.S)
+            self.put(data, int(m.group(1)) / 1e9 if m else time.monotonic())
 
 
-RGBVIEW = FileView(RGB_PREVIEW)
+RGBVIEW = RgbView(RGB_PREVIEW)
 
 
 # ---------------------------------------------------------------- status
@@ -638,7 +694,7 @@ code,#sessions td:first-child{font-family:ui-monospace,Menlo,Consolas,monospace;
 .feeds{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:.8em;align-items:start}
 .feed-card{margin:0;padding:.6em;border:1px solid #e3e3e3;background:#fafafa;border-radius:10px}
 .feed-card figcaption{font-weight:600;font-size:.9em;color:#444;margin-bottom:.4em}
-.feed-card img{display:block;width:100%;border:1px solid #ccc;border-radius:10px;background:#eee}
+.feed-card img,.feed-card canvas{display:block;width:100%;border:1px solid #ccc;border-radius:10px;background:#eee}
 #feed-evt{aspect-ratio:1;image-rendering:pixelated}
 #feed-rgb{aspect-ratio:4/3}
 .feed-note{font-size:.85em;color:#666;margin:.4em 0 0;min-height:1.3em}
@@ -685,12 +741,12 @@ th{color:#666;font-weight:normal}
 <div class="feeds">
 <figure class="feed-card">
 <figcaption>Event camera <span id="st-evt" class="st">&hellip;</span></figcaption>
-<img id="feed-evt" src="/stream/event" alt="event camera live view">
+<canvas id="feed-evt" role="img" aria-label="event camera live view"></canvas>
 <p id="note-evt" class="feed-note"></p>
 </figure>
 <figure class="feed-card" id="card-rgb" hidden>
 <figcaption>RGB camera <span id="st-rgb" class="st">&hellip;</span></figcaption>
-<img id="feed-rgb" alt="RGB camera live view" hidden>
+<canvas id="feed-rgb" role="img" aria-label="RGB camera live view" hidden></canvas>
 <p id="ph-rgb" class="feed-placeholder">not running</p>
 <p id="note-rgb" class="feed-note"></p>
 </figure>
@@ -731,6 +787,53 @@ th{color:#666;font-weight:normal}
 
 <script>
 const $=id=>document.getElementById(id);let recording=false,lastSet='';
+// Live views. Every frame comes with the time the camera took it (the Pi's clock). Frames wait a moment
+// (LIVE.delay) and are drawn on a steady clock, so uneven arrival over Wi-Fi does not show; both views use
+// the same clock, so they stay in step. LIVE.base = smallest (arrival time - camera time) seen = the fastest trip.
+const OLD=!(window.ReadableStream&&window.createImageBitmap&&window.AbortController);   // then: plain MJPEG in an <img>
+const LIVE={base:null,delay:.12,last:0,views:{}};
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+function mkView(name,id){const v={name,el:$(id),on:false,q:[],late:[],shown:0,fps:0,ctl:null,ctx:null,seen:0};LIVE.views[name]=v;
+ if(OLD){const im=document.createElement('img');im.id=id;im.alt=v.el.getAttribute('aria-label');im.hidden=v.el.hidden;v.el.replaceWith(im);v.el=im;}
+ else{v.ctx=v.el.getContext('2d');pump(v);}}
+function setView(name,on){const v=LIVE.views[name];if(v.on===on)return;v.on=on;
+ if(OLD){if(on)v.el.src='/stream/'+name+'?'+Date.now();else v.el.removeAttribute('src');}
+ else if(!on&&v.ctl)v.ctl.abort();}
+function drop(v){for(const f of v.q)f.bmp.close();v.q=[];v.late=[];}
+function arrive(v,t,a,bmp){const d=a-t;   // t: camera time, a: arrival time (both seconds, different clocks)
+ LIVE.base=LIVE.base===null?d:Math.min(d,LIVE.base+Math.min(1,a-LIVE.last)*5e-4);LIVE.last=a;   // creeps up 0.5 ms/s: follows clock drift
+ v.late.push(d-LIVE.base);if(v.late.length>150)v.late.shift();
+ v.q.push({t,bmp});while(v.q.length>90)v.q.shift().bmp.close();}
+async function pump(v){for(;;){
+ if(!v.on||document.hidden){await sleep(250);continue;}
+ v.ctl=new AbortController();v.seen=performance.now();   // seen: when data last came (ms)
+ if(!Object.values(LIVE.views).some(o=>o!==v&&o.on&&performance.now()-o.seen<3000))LIVE.base=null;   // no view running: the Pi's clock may have restarted
+ try{const r=await fetch('/frames/'+v.name,{signal:v.ctl.signal,cache:'no-store'});if(!r.ok)throw 0;
+  const rd=r.body.getReader();let buf=new Uint8Array(0);
+  for(;;){const {done,value}=await rd.read();if(done)break;const a=performance.now()/1000;v.seen=a*1000;
+   const nb=new Uint8Array(buf.length+value.length);nb.set(buf);nb.set(value,buf.length);buf=nb;
+   while(buf.length>=12){const dv=new DataView(buf.buffer,buf.byteOffset,12),t=dv.getFloat64(0,true),n=dv.getUint32(8,true);
+    if(buf.length<12+n)break;
+    const jpg=buf.slice(12,12+n);buf=buf.subarray(12+n);
+    if(n)arrive(v,t,a,await createImageBitmap(new Blob([jpg],{type:'image/jpeg'})));}}
+ }catch(x){}
+ drop(v);await sleep(1000);}}
+function draw(){const T=LIVE.base===null?-1:performance.now()/1000-LIVE.base-LIVE.delay;   // camera time to show now
+ for(const v of Object.values(LIVE.views)){let f=null;
+  while(v.q.length&&v.q[0].t<=T){if(f)f.bmp.close();f=v.q.shift();}
+  if(f){const c=v.el;if(c.width!==f.bmp.width||c.height!==f.bmp.height){c.width=f.bmp.width;c.height=f.bmp.height;}
+   v.ctx.drawImage(f.bmp,0,0);f.bmp.close();v.shown++;}}
+ requestAnimationFrame(draw);}
+function tune(){let want=0;   // once a second: frames shown per second; delay = how late frames arrive (95 % of them) + 40 ms
+ for(const v of Object.values(LIVE.views)){v.fps=v.shown;v.shown=0;
+  if(v.on&&v.ctl&&performance.now()-v.seen>5000)v.ctl.abort();   // silent for 5 s (the server sends something every 2 s): connect again
+  const l=v.late.filter(x=>x<.5).sort((x,y)=>x-y);   // half a second late is a break in the link, not unevenness
+  if(l.length>20)want=Math.max(want,l[Math.floor(l.length*.95)]);}
+ if(want){want=Math.min(.5,want+.04);LIVE.delay=want>LIVE.delay?want:LIVE.delay+(want-LIVE.delay)*.1;}}
+function viewNote(name){const v=LIVE.views[name];return OLD||!v.on?'':' · view '+v.fps+'/s, buffer '+Math.round(LIVE.delay*1000)+' ms';}
+mkView('event','feed-evt');mkView('rgb','feed-rgb');setView('event',true);
+if(!OLD){requestAnimationFrame(draw);setInterval(tune,1000);
+ document.addEventListener('visibilitychange',()=>{if(document.hidden)for(const v of Object.values(LIVE.views))if(v.ctl)v.ctl.abort();});}   // nobody looking: stop the streams
 function esc(t){return String(t??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
 function fmtS(s){if(s==null)return'';s=Math.round(s);const h=Math.floor(s/3600),m=Math.floor(s%3600/60);
  return (h?h+':'+String(m).padStart(2,'0'):m)+':'+String(s%60).padStart(2,'0');}
@@ -759,17 +862,16 @@ async function poll(){let s;try{s=await (await fetch('/api/status')).json();}cat
  pill('p-disk',s.sys.disk_free_gb+' GB free',s.sys.disk_free_gb<5?'warn':'');
  $('btn-start').disabled=recording;$('btn-stop').disabled=!recording;
  $('rec-time').textContent=recording?('recording '+s.group):'';
- const errs=[s.error,r.available&&r.mode!=='off'?r.error:''].filter(Boolean);$('banner').hidden=!errs.length;$('banner').textContent=errs.join(' · ');
+ const errs=[s.error,s.view_error,r.available&&r.mode!=='off'?r.error:''].filter(Boolean);$('banner').hidden=!errs.length;$('banner').textContent=errs.join(' · ');
  stat('st-evt',recording?'recording':(s.mode==='live'?'live':'off'),recording?'running':(s.mode==='live'?'live':''));
- $('note-evt').textContent=e.events_per_s!=null?((e.events_per_s/1e6).toFixed(2)+' M events/s'+(recording?(' · '+e.mb_per_s.toFixed(1)+' MB/s · '+e.mb_written.toFixed(0)+' MB · dropped '+(e.dropped+e.queue_full)):(' · '+e.format))):'waiting for the camera…';
+ $('note-evt').textContent=e.events_per_s!=null?((e.events_per_s/1e6).toFixed(2)+' M events/s'+(recording?(' · '+e.mb_per_s.toFixed(1)+' MB/s · '+e.mb_written.toFixed(0)+' MB · dropped '+(e.dropped+e.queue_full)):(' · '+e.format))+viewNote('event')):'waiting for the camera…';
  $('card-rgb').hidden=$('rgb-toggle').hidden=$('rgb-settings').hidden=!r.available;
- if(r.available){const on=r.mode!=='off',im=$('feed-rgb');im.hidden=!on;$('ph-rgb').hidden=on;
-  if(on&&!im.getAttribute('src'))im.src='/stream/rgb?'+Date.now();if(!on&&im.getAttribute('src'))im.removeAttribute('src');
+ if(r.available){const on=r.mode!=='off',im=LIVE.views.rgb.el;im.hidden=!on;$('ph-rgb').hidden=on;setView('rgb',on);
   if(q.size)im.style.aspectRatio=q.size[0]+'/'+q.size[1];
   stat('st-rgb',r.mode==='recording'?'recording':(r.mode==='live'?(recording?'live, not recorded':'live'):'off'),r.mode==='recording'?'running':(r.mode==='live'?'live':''));
   const exp=q.exposure_ms!=null?' · exposure '+q.exposure_ms.toFixed(1)+' ms':'';
-  $('note-rgb').textContent=r.mode==='recording'?((q.saved??0)+' images · '+(q.save_fps??'')+'/s · '+(q.mb_written??0).toFixed(0)+' MB · dropped '+(q.dropped??0)+exp):
-   (r.mode==='live'?((q.size?q.size[0]+' × '+q.size[1]:'')+exp):'');
+  $('note-rgb').textContent=(r.mode==='recording'?((q.saved??0)+' images · '+(q.save_fps??'')+'/s · '+(q.mb_written??0).toFixed(0)+' MB · dropped '+(q.dropped??0)+exp):
+   (r.mode==='live'?((q.size?q.size[0]+' × '+q.size[1]:'')+exp):''))+(on?viewNote('rgb'):'');
   $('ph-rgb').textContent=r.error||'not running';}
  showSettings(s.settings,r.available);$('erc').textContent=s.erc>0?(s.erc/1e6)+' million':'an unlimited number of';}
 async function loadRecs(){let r;try{r=await (await fetch('/api/recordings')).json();}catch(x){return;}
@@ -806,13 +908,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._send(200, {"mode": REC.mode, "group": REC.group, "elapsed_s": el, "error": REC.error,
                                     "evt": evt_status(), "power": power_status(), "sys": system_status(),
                                     "events_in_view": VIEW.events_in_view,
+                                    "view_error": "" if EVT_PAINTS["ok"] else VIEW_OFF_NOTE,
                                     "settings": RGBREC.public(), "erc": ERC,
                                     "rgb": {"available": RGBREC.available(), "want": RGBREC.want, "mode": RGBREC.mode,
                                             "error": RGBREC.error,
                                             "status": rgb_status() if RGBREC.mode != "off" else {}}})
         if self.path == "/api/recordings":
             return self._send(200, recordings())
-        if self.path == "/stream/event":
+        if self.path == "/frames/event":                   # the page's player: frames with their time
+            return self._frames(VIEW)
+        if self.path == "/frames/rgb":
+            return self._frames(RGBVIEW)
+        if self.path.split("?")[0] == "/stream/event":      # plain MJPEG, for a browser too old for the player
             return self._stream(VIEW)
         if self.path.split("?")[0] == "/stream/rgb":
             return self._stream(RGBVIEW)
@@ -842,12 +949,34 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._send(200, RGBREC.public())
         return self._send(404, {"error": "not found"})
 
-    def _stream(self, view):
+    def _open_stream(self, ctype):
         self.send_response(200)
-        self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=f")
+        self.send_header("Content-Type", ctype)
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Connection", "close")
         self.end_headers()
+        self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)   # each frame leaves at once
+        self.connection.settimeout(15)                                          # a viewer that vanished
+
+    def _frames(self, view):
+        """A live view for the page's player. Each frame: its time (8 bytes, float64, seconds on the Pi's
+        monotonic clock), the JPEG's length (4 bytes), the JPEG; little-endian. Length 0 = nothing new
+        for 2 s (keeps the connection checked). One write per frame; a slow viewer just misses frames."""
+        self._open_stream("application/octet-stream")
+        seen = 0
+        try:
+            while True:
+                with view.cond:                       # wait for a newer frame; never queue old ones
+                    new = view.cond.wait_for(lambda: view.count != seen, timeout=2.0)
+                    jpg, t, seen = view.jpeg, view.t, view.count
+                self.wfile.write(struct.pack("<dI", t, len(jpg)) + jpg if new and jpg else struct.pack("<dI", 0.0, 0))
+        except OSError:                               # viewer gone (also a timed-out or reset connection)
+            pass
+        self.close_connection = True
+
+    def _stream(self, view):
+        self._open_stream("multipart/x-mixed-replace; boundary=f")
         seen = 0
         try:
             while True:
@@ -856,10 +985,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     jpg, seen = view.jpeg, view.count
                 if not jpg:
                     continue
-                self.wfile.write(b"--f\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n" % len(jpg))
-                self.wfile.write(jpg + b"\r\n")
-                self.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+                self.wfile.write(b"--f\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n%s\r\n" % (len(jpg), jpg))
+        except OSError:
             pass
         self.close_connection = True
 
@@ -890,6 +1017,9 @@ def main():
     if os.path.exists(SETUP):
         subprocess.run([SETUP], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
     EVT_DEV["path"] = find_evt_device()
+    EVT_PAINTS["ok"] = evtget_paints()
+    if not EVT_PAINTS["ok"]:
+        print(VIEW_OFF_NOTE, flush=True)
     threading.Thread(target=VIEW.run, daemon=True).start()
     threading.Thread(target=REC.watch, daemon=True).start()
     threading.Thread(target=RGBVIEW.run, daemon=True).start()

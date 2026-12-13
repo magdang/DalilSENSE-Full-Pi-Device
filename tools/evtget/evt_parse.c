@@ -1,4 +1,4 @@
-/* evt_parse.c - see evt_parse.h. Plain C99, builds anywhere (also on the Mac for tests).
+/* evt_parse.c - see evt_parse.h. Plain C (gcc or clang), builds anywhere (also on the Mac for tests).
  *
  * Event layouts (Prophesee documentation for EVT 2.0 / 2.1 / 3.0):
  *  EVT2  (32-bit): [31:28] type  0 CD_OFF, 1 CD_ON, 8 TIME_HIGH, 0xA EXT_TRIGGER, 0xE OTHERS
@@ -123,6 +123,65 @@ void evt_scan(evt_format_t f, const uint8_t *buf, size_t len, evt_scan_t *o) {
             case 0x8: high = (int64_t)(w & 0x0FFF) << 12; break;           /* TIME_HIGH */
             case 0x6:                                                       /* TIME_LOW */
                 if (high >= 0) note_time(o, high | (w & 0x0FFF));
+                break;
+            default: break;
+            }
+        }
+    }
+}
+
+/* ------------------------------------------------------------ live picture */
+void evt_view_init(evt_view_t *v, uint8_t *pix, int width, int height) {
+    memset(v, 0, sizeof(*v));
+    v->pix = pix;
+    v->width = width;
+    v->height = height;
+    v->y = -1;
+    evt_view_clear(v);
+}
+
+void evt_view_clear(evt_view_t *v) {
+    memset(v->pix, EVT_VIEW_NONE, (size_t)v->width * (size_t)v->height);
+    v->events = 0;
+}
+
+static void view_dot(evt_view_t *v, int x, int y, int on) {
+    if (x < 0 || x >= v->width || y < 0 || y >= v->height) return;   /* not a pixel of this sensor */
+    v->pix[(size_t)y * (size_t)v->width + (size_t)x] = on ? EVT_VIEW_ON : EVT_VIEW_OFF;
+    v->events++;
+}
+
+void evt_view_paint(evt_view_t *v, evt_format_t f, const uint8_t *buf, size_t len) {
+    size_t n = len / evt_word_size(f);
+
+    if (f == EVT_FMT_EVT21) {                  /* one word = up to 32 pixels of one row */
+        for (size_t i = 0; i < n; i++) {
+            uint64_t w = rd64(buf + i * 8);
+            unsigned type = (unsigned)(w >> 60);
+            if (type > 1) continue;
+            int x = (int)((w >> 43) & 0x7FF), y = (int)((w >> 32) & 0x7FF);
+            for (uint32_t m = (uint32_t)w; m; m &= m - 1) view_dot(v, x + __builtin_ctz(m), y, (int)type);
+        }
+    } else if (f == EVT_FMT_EVT2) {            /* one word = one pixel */
+        for (size_t i = 0; i < n; i++) {
+            uint32_t w = rd32(buf + i * 4);
+            unsigned type = w >> 28;
+            if (type <= 1) view_dot(v, (int)((w >> 11) & 0x7FF), (int)(w & 0x7FF), (int)type);
+        }
+    } else {                                   /* EVT3: row, then single pixels or vectors of pixels */
+        for (size_t i = 0; i < n; i++) {
+            uint16_t w = rd16(buf + i * 2);
+            switch (w >> 12) {
+            case 0x0: v->y = w & 0x7FF; break;                                        /* EVT_ADDR_Y */
+            case 0x2: view_dot(v, w & 0x7FF, v->y, (w >> 11) & 1); break;             /* EVT_ADDR_X: one pixel */
+            case 0x3: v->x = w & 0x7FF; v->pol = (w >> 11) & 1; break;                /* VECT_BASE_X */
+            case 0x4:                                                                 /* VECT_12 */
+                for (unsigned m = w & 0x0FFFu; m; m &= m - 1) view_dot(v, v->x + __builtin_ctz(m), v->y, v->pol);
+                v->x += 12;
+                break;
+            case 0x5:                                                                 /* VECT_8 */
+                for (unsigned m = w & 0x00FFu; m; m &= m - 1) view_dot(v, v->x + __builtin_ctz(m), v->y, v->pol);
+                v->x += 8;
                 break;
             default: break;
             }
