@@ -60,7 +60,7 @@ evt-<group>/events.raw     raw events (EVT2.1), the original record
 evt-<group>/frames.csv     per camera buffer: seq, mono_ns, wall_ms, offset, length, sensor_us
 rgb-<group>/rgb_capture_0_<idx>_<ms>.jpg
 evt-json-<group>/evt_capture_<idx>_<ms>.json   events per RGB image (made after the run)
-sync.csv
+sync-<group>/sync.csv      one row per RGB image: the event buffer nearest in time (Jetson format, written after Stop)
 ```
 
 `<ms>` = wall clock (Unix ms); `t_rel_ms` = ms since the Start click. Don't edit recordings; copy them to analyse.
