@@ -16,6 +16,8 @@ python3 check_raw.py ~/rec/test4 --png view.png              # decode, count, pi
 
 Camera controls (`v4l2-ctl -d /dev/v4l-subdev2 -l`): `evt_format` 0/1/2 = EVT2/EVT2.1/EVT3; `erc_enable`, `erc_rate` (0–200,000,000, default 10,000,000); biases `bias_fo` 19–50 (34), `bias_hpf` 0–127 (40), `bias_diff_on` 24–78 (25), `bias_diff` 41–51 (51), `bias_diff_off` 19–127 (28), `bias_refr` 0–127 (10). Settings stay until the Pi restarts; every recording saves them in `run.json`.
 
+**Region of interest:** `--roi X,Y,W,H` makes the camera report only the events inside one window (`X+W` and `Y+H` at most 319); with `--roni` only the events outside it; `--roi off` uses the whole sensor again. The driver keeps the window until the Pi restarts, so the dashboard always sends one or the other. The driver's `roi_set` control is a block of its own kind (a count and up to 18 windows), which `v4l2-ctl` cannot set; `evtget` checks the block's size first and leaves a driver with another layout alone (`roi_status` in `run.json` says what happened). Not yet tried on the camera (written 2026-12-14 from the driver's source, prophesee-ai/linux-sensor-drivers).
+
 **Rate cap:** use `--erc RATE`, not `--ctrl erc_rate=…`. The driver resets the cap when streaming starts and only accepts a new rate together with `erc_enable` while streaming, so `evtget` applies it right after streaming starts.
 
 Live view while recording, two ways:

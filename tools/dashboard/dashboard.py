@@ -22,14 +22,23 @@ What it does
     in the Jetson dashboard's format (see pisync.py).
   * Recordings list with one-click download (one .tar per recording). Folder names follow the
     Jetson: ~/data/<group>/evt-<group>/, rgb-<group>/, sync-<group>/sync.csv, run.json.
+  * Camera settings on the page ("Show settings" in the Record box), no code to change: for the event
+    camera the rate cap, the six biases, the data format and the live view's rotation; for the RGB
+    camera images per second, size, file format, exposure, white balance, the picture's look and object
+    detection (run by the AI Camera's own chip; the page draws the boxes, the Pi draws nothing).
+    A change is kept on the Pi (~/.config/dalil/dashboard.json), restarts that camera's live view so it
+    shows at once, and is written into every recording: <group>/run.json ("settings"), the event
+    recorder's run.json (the values read back from the camera) and the RGB recorder's run.json.
   * The page looks like the Jetson's "Wearable sensor recorder" (white), with the RGB images per
     second and image size under "Show settings" in the Record box; logos and colours follow the ImpactLab project
     page (cmu-impactlab.org/projects/dalilsense): ImpactLab logo at the top, CMU-Q, CS and S3D
     logos at the bottom (files in logos/).
 
 Only Python's standard library + numpy + Pillow. Settings can be changed with
-environment variables (DALIL_PORT, DALIL_DATA, DALIL_EVTGET, DALIL_FORMAT, DALIL_ERC, DALIL_VIEW_FPS; for the
-RGB camera DALIL_RGB=0 to hide it, DALIL_RGB_SIZE, DALIL_RGB_FPS, DALIL_RGB_FORMAT, DALIL_RGB_ROTATE).
+environment variables (DALIL_PORT, DALIL_DATA, DALIL_EVTGET; DALIL_RGB=0 to hide the RGB camera). The
+camera settings' first values can be given the same way (DALIL_FORMAT, DALIL_ERC, DALIL_VIEW_FPS,
+DALIL_ROTATE, DALIL_MIRROR, DALIL_RGB_SIZE, DALIL_RGB_FPS, DALIL_RGB_FORMAT, DALIL_RGB_ROTATE); what
+is chosen on the page replaces them.
 """
 import ctypes
 import glob
@@ -64,7 +73,8 @@ DATA = Path(os.environ.get("DALIL_DATA", HOME / "data"))
 EVTGET = os.environ.get("DALIL_EVTGET", str(HOME / "tools/evtget/evtget"))
 SETUP = os.environ.get("DALIL_SETUP", str(HOME / "rpi-sensor-drivers/rp5_setup_v4l.sh"))
 EVT_DEVICE = os.environ.get("DALIL_EVT_DEVICE", "")      # event camera's /dev/videoN; empty = find it
-FORMAT = os.environ.get("DALIL_FORMAT", "evt3")          # camera format: evt3 (default) or evt21
+# The camera settings below (to SETTINGS) are only the first values: the page changes them (class Settings)
+FORMAT = os.environ.get("DALIL_FORMAT", "evt3")          # camera format: evt3 (default), evt21 or evt2
 ERC = int(os.environ.get("DALIL_ERC", "2000000"))        # rate cap, events/s (0 = off)
 EVT_VIEW = os.environ.get("DALIL_EVT_VIEW", "/dev/shm/dalil_evt_view.bin")   # evtget's picture of the events
 STATUS = os.environ.get("DALIL_STATUS", "/dev/shm/dalil_evt_status.json")
@@ -82,6 +92,7 @@ SYNC_MAX_GAP_MS = int(os.environ.get("DALIL_SYNC_MAX_GAP_MS", "250"))   # as on 
 RGB_FORMAT = os.environ.get("DALIL_RGB_FORMAT", "jpg")   # jpg (default) or png (about 6x larger files)
 RGB_ROTATE = os.environ.get("DALIL_RGB_ROTATE", "0")     # 0: upright as mounted (checked on the device); 180 to turn it
 RGB_ARGS = os.environ.get("DALIL_RGB_ARGS", "")          # extra rgbget_pi options, e.g. --fake
+DETECT_DIR = Path(os.environ.get("DALIL_DETECT_DIR", "/usr/share/imx500-models"))   # the AI Camera's ready-made models
 RGB_PREVIEW = os.environ.get("DALIL_RGB_PREVIEW", "/dev/shm/dalil_rgb_preview.jpg")
 RGB_STATUS = os.environ.get("DALIL_RGB_STATUS", "/dev/shm/dalil_rgb_status.json")
 SETTINGS = Path(os.environ.get("DALIL_SETTINGS", HOME / ".config" / "dalil" / "dashboard.json"))
@@ -94,19 +105,225 @@ def now_wall_ms():
     return int(time.time() * 1000)
 
 
+# ---------------------------------------------------------------- settings
+# The event camera's biases: name, lowest, highest, default, as noted in tools/evtget/README.md. When the
+# camera can be asked (v4l2-ctl on the Pi), its own numbers replace these (Settings.ask_camera).
+EVT_BIASES = (("bias_diff_on", 24, 78, 25), ("bias_diff_off", 19, 127, 28), ("bias_refr", 0, 127, 10),
+              ("bias_hpf", 0, 127, 40), ("bias_fo", 19, 50, 34), ("bias_diff", 41, 51, 51))
+AWB_MODES = ("auto", "incandescent", "tungsten", "fluorescent", "indoor", "daylight", "cloudy", "manual")
+
+
+def detect_models():
+    """Object-detection models the AI Camera can run by itself, finished on its own chip so the Pi does no
+    picture work: the "_pp" files of the imx500-models package, without those that still need work on the
+    Pi. With the test pattern (--fake) there is one made-up model."""
+    found = sorted(f.name for f in DETECT_DIR.glob("*_pp.rpk")
+                   if re.search(r"ssd|efficientdet", f.name) and not re.search(r"nanodet|yolo", f.name))
+    return (["fake"] if "--fake" in RGB_ARGS else []) + found
+
+
+def _first(value, choices, fallback):
+    return value if value in choices else fallback
+
+
+def _spec():
+    """Every setting of the page: kind, default, range or choices, the words used in an error, and which
+    camera's live view must restart to show a change ("evt", "rgb" or none)."""
+    def num(name, default, lo, hi, cam, kind="num"):
+        return {"kind": kind, "default": default, "lo": lo, "hi": hi, "name": name, "cam": cam}
+
+    def pick(name, default, choices, cam):
+        return {"kind": "choice", "default": default, "choices": tuple(choices), "name": name, "cam": cam}
+
+    def flag(name, default, cam):
+        return {"kind": "bool", "default": default, "name": name, "cam": cam}
+
+    try:
+        fps = min(max(float(RGB_FPS), 1.0), 30.0)
+    except ValueError:
+        fps = 4.0
+    try:
+        view_fps = min(max(int(float(VIEW_FPS)), 5), 60)
+    except ValueError:
+        view_fps = 30
+    sizes = RGB_SIZES if RGB_SIZE in RGB_SIZES else RGB_SIZES + (RGB_SIZE,)
+    sp = {
+        "record_rgb": flag("RGB camera", True, None),
+        # RGB camera: what is saved
+        "rgb_fps": num("images per second", fps, 1, 30, None),
+        "rgb_size": pick("image size", RGB_SIZE, sizes, "rgb"),
+        "rgb_format": pick("file format", _first(RGB_FORMAT, ("jpg", "png"), "jpg"), ("jpg", "png"), None),
+        "rgb_quality": num("JPEG quality", 90, 50, 100, None, "int"),
+        "rgb_rotate": pick("rotation", _first(RGB_ROTATE, ("0", "180"), "0"), ("0", "180"), "rgb"),
+        # RGB camera: exposure
+        "rgb_exposure": pick("exposure", "auto", ("auto", "manual"), "rgb"),
+        "rgb_exposure_mode": pick("automatic exposure", "short", ("short", "normal"), "rgb"),
+        "rgb_ev": num("exposure compensation", 0.0, -4, 4, "rgb"),
+        "rgb_exposure_ms": num("exposure time", 8.0, 0.05, 35, "rgb"),
+        "rgb_gain": num("gain", 2.0, 1, 32, "rgb"),
+        # RGB camera: colour and look
+        "rgb_awb": pick("white balance", "auto", AWB_MODES, "rgb"),
+        "rgb_red_gain": num("red gain", 1.5, 0.1, 8, "rgb"),
+        "rgb_blue_gain": num("blue gain", 1.5, 0.1, 8, "rgb"),
+        "rgb_brightness": num("brightness", 0.0, -1, 1, "rgb"),
+        "rgb_contrast": num("contrast", 1.0, 0, 4, "rgb"),
+        "rgb_saturation": num("saturation", 1.0, 0, 4, "rgb"),
+        "rgb_sharpness": num("sharpness", 1.0, 0, 8, "rgb"),
+        # RGB camera: object detection on the camera's own chip (off unless chosen)
+        "rgb_detect": pick("object detection", "off", ["off"] + detect_models(), "rgb"),
+        "rgb_detect_min": num("lowest confidence", 0.5, 0.05, 0.95, "rgb"),
+        "rgb_detect_max": num("most objects per image", 10, 1, 20, "rgb", "int"),
+        "rgb_detect_show": flag("show detections in the live view", True, None),
+        # event camera
+        "evt_erc": num("rate cap", max(0, ERC), 0, 200_000_000, "evt", "int"),
+        "evt_format": pick("data format", _first(FORMAT, ("evt3", "evt21", "evt2"), "evt3"), ("evt3", "evt21", "evt2"), "evt"),
+        "evt_view_rotate": pick("live view rotation", _first(str(ROTATE), ("0", "90", "180", "270"), "0"),
+                                ("0", "90", "180", "270"), None),
+        "evt_view_mirror": flag("live view mirror", MIRROR, None),
+        "evt_view_fps": num("live view pictures per second", view_fps, 5, 60, "evt", "int"),
+    }
+    for name, lo, hi, default in EVT_BIASES:
+        sp["evt_" + name] = num(name, default, lo, hi, "evt", "int")
+    # region of interest: one window; the driver wants left + width and top + height at most 319
+    sp["evt_roi"] = pick("region of interest", "off", ("off", "inside", "outside"), "evt")
+    sp["evt_roi_x"] = num("window left", 80, 0, W - 2, "evt", "int")
+    sp["evt_roi_y"] = num("window top", 80, 0, H - 2, "evt", "int")
+    sp["evt_roi_w"] = num("window width", 160, 1, W - 1, "evt", "int")
+    sp["evt_roi_h"] = num("window height", 160, 1, H - 1, "evt", "int")
+    return sp
+
+
+class Settings:
+    """The camera settings chosen on the page. Kept in SETTINGS (a small JSON file) so they survive a restart;
+    every recording gets a copy in its run.json."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.spec = _spec()
+        self.v = {k: sp["default"] for k, sp in self.spec.items()}
+        self.limits_from = "the project's notes"       # or "the camera", once it could be asked
+        try:
+            saved = json.loads(SETTINGS.read_text())
+        except (OSError, ValueError):
+            saved = {}
+        for k, val in (saved.items() if isinstance(saved, dict) else ()):
+            try:
+                self.v[k] = self.check(k, val)
+            except (ValueError, KeyError):
+                pass                                    # a value from an older version: keep the default
+
+    def check(self, k, val):
+        """The value in its proper type, or ValueError with a sentence for the user."""
+        sp = self.spec[k]
+        if sp["kind"] == "bool":
+            return val in (True, 1, "1", "true", "on")
+        if sp["kind"] == "choice":
+            if str(val) not in sp["choices"]:
+                raise ValueError("%s must be one of %s" % (sp["name"], ", ".join(sp["choices"])))
+            return str(val)
+        try:
+            f = float(val)
+        except (TypeError, ValueError):
+            f = float("nan")
+        if not sp["lo"] <= f <= sp["hi"]:               # also false for "not a number"
+            raise ValueError("%s must be a number from %g to %g" % (sp["name"], sp["lo"], sp["hi"]))
+        if sp["kind"] == "int":
+            if f != int(f):
+                raise ValueError("%s must be a whole number" % sp["name"])
+            return int(f)
+        return f
+
+    def get(self):
+        with self.lock:
+            return dict(self.v)
+
+    def __getitem__(self, k):
+        return self.v[k]
+
+    def public_spec(self):
+        return {k: ({"lo": sp["lo"], "hi": sp["hi"], "default": sp["default"]} if "lo" in sp else
+                    {"default": sp["default"], "choices": sp.get("choices")})
+                for k, sp in self.spec.items()}
+
+    def _save(self):
+        try:
+            SETTINGS.parent.mkdir(parents=True, exist_ok=True)
+            tmp = SETTINGS.with_name(SETTINGS.name + ".tmp")
+            tmp.write_text(json.dumps(self.v, indent=1))
+            os.replace(tmp, SETTINGS)
+        except OSError:
+            pass
+
+    def change(self, asked, reset=None):
+        """Values from the page ({key: text}); reset = "evt" or "rgb" puts that camera back to its defaults.
+        Nothing changes if one value is wrong (ValueError). Returns the cameras whose live view must restart."""
+        new = {}
+        if reset in ("evt", "rgb"):
+            new.update({k: sp["default"] for k, sp in self.spec.items() if k.startswith(reset + "_")})
+        for k, val in asked.items():
+            if k not in self.spec:
+                raise ValueError("unknown setting: %s" % k)
+            new[k] = self.check(k, val)
+        after = dict(self.v, **new)
+        if after["evt_roi_x"] + after["evt_roi_w"] > W - 1 or after["evt_roi_y"] + after["evt_roi_h"] > H - 1:
+            raise ValueError("the window does not fit: left + width and top + height can be at most %d" % (W - 1))
+        with self.lock:
+            changed = {k for k, val in new.items() if self.v[k] != val}
+            self.v.update(new)
+            if changed:
+                self._save()
+        return {self.spec[k]["cam"] for k in changed} - {None}
+
+    def ask_camera(self):
+        """Take the biases' and the rate cap's ranges and defaults from the event camera itself. Without
+        v4l2-ctl or the camera (the Mac, a test) the project's notes stay."""
+        ctl = {}
+        for dev in sorted(glob.glob("/dev/v4l-subdev*")):
+            text = read_cmd(["v4l2-ctl", "-d", dev, "-l"], timeout=5)
+            if "evt_format" in text:
+                for m in re.finditer(r"^\s*(\w+)\s+0x[0-9a-f]+\s+\(\w+\)\s*:(.*)$", text, re.M):
+                    ctl[m.group(1)] = {a: int(b) for a, b in re.findall(r"(min|max|default)=(-?\d+)", m.group(2))}
+                break
+        seen = False
+        with self.lock:
+            for name, key in [(b[0], "evt_" + b[0]) for b in EVT_BIASES] + [("erc_rate", "evt_erc")]:
+                c = ctl.get(name) or {}
+                if not ("min" in c and "max" in c and c["min"] < c["max"]):
+                    continue
+                seen = True
+                sp = self.spec[key]
+                if key == "evt_erc":
+                    sp["hi"] = c["max"]                 # 0 stays allowed (no cap); the default stays the project's
+                else:
+                    sp["lo"], sp["hi"] = c["min"], c["max"]
+                    if "default" in c and c["min"] <= c["default"] <= c["max"]:
+                        if self.v[key] == sp["default"]:
+                            self.v[key] = c["default"]
+                        sp["default"] = c["default"]
+                self.v[key] = int(min(max(self.v[key], sp["lo"]), sp["hi"]))
+            if seen:
+                self.limits_from = "the camera"
+        return seen
+
+
 # ---------------------------------------------------------------- recorder
 EVT_DEV = {"path": EVT_DEVICE}
 EVT_PAINTS = {"ok": True}        # False: this evtget has no --view (built before the dashboard was updated)
 VIEW_OFF_NOTE = "Event live view is off: evtget is older than this dashboard. Rebuild it: cd ~/tools/evtget && make"
 
 
-def evtget_paints():
-    """True if this evtget can paint the live picture (--view). Recording never depends on it."""
+EVT_ROI = {"ok": True}           # False: this evtget has no --roi (built before the settings were added)
+ROI_OFF_NOTE = "Region of interest is not used: evtget is older than this dashboard. Rebuild it: cd ~/tools/evtget && make"
+
+
+def evtget_can():
+    """What this evtget can do, from its --help: paint the live picture (--view), set a region of interest
+    (--roi). Recording never depends on either."""
     try:
         r = subprocess.run([EVTGET, "--help"], capture_output=True, text=True, timeout=5)
     except (OSError, subprocess.TimeoutExpired):
-        return False
-    return "--view" in r.stdout + r.stderr
+        return False, False
+    return "--view" in r.stdout + r.stderr, "--roi" in r.stdout + r.stderr
 
 
 def write_sync(gdir):
@@ -148,16 +365,37 @@ class Recorder:
         self.error = ""
 
     def _spawn(self, args, log_path=None):
-        cmd = [EVTGET, "--set-format", FORMAT, "--status", STATUS, "-q"]
+        c = CFG.get()
+        cmd = [EVTGET, "--set-format", c["evt_format"], "--status", STATUS, "-q", "--erc", str(c["evt_erc"])]
+        for name, _lo, _hi, _default in EVT_BIASES:      # always all six: the camera keeps a bias until the Pi restarts
+            cmd += ["--ctrl", "%s=%d" % (name, c["evt_" + name])]
+        if EVT_ROI["ok"]:                                # always sent: the camera keeps a window until the Pi restarts
+            cmd += ["--roi", "off" if c["evt_roi"] == "off" else "%d,%d,%d,%d" % tuple(c["evt_roi_" + a] for a in "xywh")]
+            if c["evt_roi"] == "outside":
+                cmd += ["--roni"]
         if EVT_PAINTS["ok"]:
-            cmd += ["--view", EVT_VIEW, "--view-fps", VIEW_FPS]
-        if ERC > 0:
-            cmd += ["--erc", str(ERC)]
+            cmd += ["--view", EVT_VIEW, "--view-fps", str(c["evt_view_fps"])]
         if EVT_DEV["path"]:
             cmd += ["-d", EVT_DEV["path"]]
         cmd += args
-        log = open(log_path, "ab") if log_path else subprocess.DEVNULL
-        return subprocess.Popen(cmd, stdout=log, stderr=log if log_path else subprocess.DEVNULL)
+        if log_path:
+            log = open(log_path, "ab")
+        else:                                            # live view: keep what evtget says, to show why it stopped
+            log = open(LIVE_LOG, "wb")
+        try:
+            return subprocess.Popen(cmd, stdout=log, stderr=log)
+        finally:
+            log.close()
+
+    @staticmethod
+    def _why():
+        """evtget's last error line from the live view's log, as a sentence for the page."""
+        try:
+            lines = [ln.strip() for ln in Path(LIVE_LOG).read_text(errors="replace").splitlines() if ln.strip()]
+        except OSError:
+            return ""
+        errs = [ln for ln in lines if ln.startswith("error")]
+        return (errs or lines or [""])[-1][:200]
 
     def _stop_proc(self, timeout):
         p = self.proc
@@ -192,9 +430,20 @@ class Recorder:
             group = time.strftime("g%Y%m%dT%H%M%S", time.localtime(click_wall / 1000))
             gdir = DATA / group
             gdir.mkdir(parents=True, exist_ok=True)
+            c = CFG.get()
             run = {"group": group, "start_click_wall_ms": click_wall, "start_click_mono_ns": click_mono,
-                   "camera_format": FORMAT, "erc_events_per_s": ERC, "recorder": "evtget",
-                   "rgb": RGBREC.settings() if RGBREC.will_record() else None}
+                   "camera_format": c["evt_format"], "erc_events_per_s": c["evt_erc"], "recorder": "evtget",
+                   "event_camera": {"data_format": c["evt_format"], "rate_cap_events_per_s": c["evt_erc"],
+                                    "biases": {b[0]: c["evt_" + b[0]] for b in EVT_BIASES},
+                                    "region_of_interest": None if c["evt_roi"] == "off" or not EVT_ROI["ok"] else {
+                                        "keeps_events": c["evt_roi"] + " the window", "left": c["evt_roi_x"],
+                                        "top": c["evt_roi_y"], "width": c["evt_roi_w"], "height": c["evt_roi_h"]},
+                                    "ranges_from": CFG.limits_from},
+                   "rgb": RGBREC.settings() if RGBREC.will_record() else None,
+                   "settings": c,                        # everything chosen on the page for this recording
+                   "settings_note": "settings = the page's values at Start. What the cameras really used: "
+                                    "evt-<group>/run.json camera_controls (read back from the event camera) and "
+                                    "rgb-<group>/run.json picture, controls_sent, camera_reported."}
             (gdir / "run.json").write_text(json.dumps(run, indent=2))
             self.proc = self._spawn(["-o", str(gdir / ("evt-" + group)), "--min-free-gb", "2"], gdir / "evtget.log")
             self.mode, self.group, self.started_mono, self.error = "recording", group, time.monotonic(), ""
@@ -234,7 +483,8 @@ class Recorder:
                 self.error = "recording ended by itself (exit %s): see evtget.log" % p.returncode
                 self.stop_recording(reason="evtget exited %s" % p.returncode)
             elif self.mode == "live":
-                self.error = "live view stopped (exit %s); restarting" % p.returncode
+                why = self._why()
+                self.error = "live view stopped (exit %s)%s; restarting" % (p.returncode, ": " + why if why else "")
                 time.sleep(2)
                 self.start_live()
 
@@ -249,66 +499,46 @@ class RgbRecorder:
         self.error = ""
         self.retry_at = 0.0
         self.rec_code = None         # exit code of a recording that ended by itself
-        self.want = True             # the "RGB camera" tick box
-        self.fps, self.size = RGB_FPS, RGB_SIZE
-        try:
-            saved = json.loads(SETTINGS.read_text())
-            self.want = bool(saved.get("record_rgb", True))
-            self.fps = self._check_fps(saved.get("rgb_fps", self.fps))
-            self.size = self._check_size(saved.get("rgb_size", self.size))
-        except (OSError, ValueError, AttributeError):
-            pass
-
-    @staticmethod
-    def _check_fps(v):
-        try:
-            f = float(v)
-        except (TypeError, ValueError):
-            f = 0
-        if not 1 <= f <= 30:
-            raise ValueError("images per second must be a number from 1 to 30")
-        return "%g" % f
-
-    @staticmethod
-    def _check_size(v):
-        if v not in RGB_SIZES and v != RGB_SIZE:
-            raise ValueError("image size must be one of %s" % ", ".join(RGB_SIZES))
-        return v
-
-    def public(self):
-        return {"record_rgb": self.want, "rgb_fps": float(self.fps), "rgb_size": self.size}
-
-    def change(self, want=None, fps=None, size=None):
-        """Settings from the page; raises ValueError with a sentence for the user. Restarts the live view
-        when the picture size changed."""
-        with self.lock:
-            new_fps = self._check_fps(fps) if fps not in (None, "") else self.fps
-            new_size = self._check_size(size) if size not in (None, "") else self.size
-            resized = new_size != self.size
-            self.fps, self.size = new_fps, new_size
-            if want is not None:
-                self.want = bool(want)
-            try:
-                SETTINGS.parent.mkdir(parents=True, exist_ok=True)
-                SETTINGS.write_text(json.dumps(self.public()))
-            except OSError:
-                pass
-        if resized:
-            self.start_live()
 
     def available(self):
         return RGB and os.path.exists(RGBGET)
 
     def will_record(self):
-        return self.available() and self.want
+        return self.available() and CFG["record_rgb"]
 
     def settings(self):
-        return {"recorder": "rgbget_pi", "size": self.size, "save_fps": float(self.fps), "format": RGB_FORMAT,
-                "rotate_deg": int(RGB_ROTATE)}
+        c = CFG.get()
+        manual = c["rgb_exposure"] == "manual"
+        return {"recorder": "rgbget_pi", "size": c["rgb_size"], "save_fps": c["rgb_fps"], "format": c["rgb_format"],
+                "jpeg_quality": c["rgb_quality"] if c["rgb_format"] == "jpg" else None,
+                "rotate_deg": int(c["rgb_rotate"]), "exposure": c["rgb_exposure"],
+                "exposure_mode": None if manual else c["rgb_exposure_mode"],
+                "exposure_compensation_ev": None if manual else c["rgb_ev"],
+                "exposure_ms": c["rgb_exposure_ms"] if manual else None, "gain": c["rgb_gain"] if manual else None,
+                "white_balance": c["rgb_awb"],
+                "red_gain": c["rgb_red_gain"] if c["rgb_awb"] == "manual" else None,
+                "blue_gain": c["rgb_blue_gain"] if c["rgb_awb"] == "manual" else None,
+                "brightness": c["rgb_brightness"], "contrast": c["rgb_contrast"],
+                "saturation": c["rgb_saturation"], "sharpness": c["rgb_sharpness"],
+                "object_detection": None if c["rgb_detect"] == "off" else {
+                    "model": c["rgb_detect"], "min_score": c["rgb_detect_min"], "max_objects_per_image": c["rgb_detect_max"]}}
 
     def _spawn(self, args, log_path=None):
-        cmd = [sys.executable, "-u", RGBGET, "--size", self.size, "--save-fps", self.fps, "--format", RGB_FORMAT,
-               "--rotate", RGB_ROTATE, "--preview", RGB_PREVIEW, "--status", RGB_STATUS] + shlex.split(RGB_ARGS) + args
+        c = CFG.get()
+        cmd = [sys.executable, "-u", RGBGET, "--size", c["rgb_size"], "--save-fps", "%g" % c["rgb_fps"],
+               "--format", c["rgb_format"], "--quality", str(c["rgb_quality"]), "--rotate", c["rgb_rotate"],
+               "--exposure", c["rgb_exposure_mode"], "--awb", c["rgb_awb"],
+               "--red-gain=%g" % c["rgb_red_gain"], "--blue-gain=%g" % c["rgb_blue_gain"],
+               "--brightness=%g" % c["rgb_brightness"], "--contrast=%g" % c["rgb_contrast"],
+               "--saturation=%g" % c["rgb_saturation"], "--sharpness=%g" % c["rgb_sharpness"]]
+        if c["rgb_exposure"] == "manual":
+            cmd += ["--exposure-ms=%g" % c["rgb_exposure_ms"], "--gain=%g" % c["rgb_gain"]]
+        else:
+            cmd += ["--ev=%g" % c["rgb_ev"]]
+        if c["rgb_detect"] != "off":
+            cmd += ["--detect", c["rgb_detect"] if c["rgb_detect"] == "fake" else str(DETECT_DIR / c["rgb_detect"]),
+                    "--detect-min=%g" % c["rgb_detect_min"], "--detect-max=%d" % c["rgb_detect_max"]]
+        cmd += ["--preview", RGB_PREVIEW, "--status", RGB_STATUS] + shlex.split(RGB_ARGS) + args
         log = open(log_path, "ab") if log_path else subprocess.DEVNULL
         return subprocess.Popen(cmd, stdout=log, stderr=log if log_path else subprocess.DEVNULL)
 
@@ -386,6 +616,8 @@ class RgbRecorder:
                 self.start_live()
 
 
+CFG = Settings()
+LIVE_LOG = STATUS + ".log"       # what evtget printed in the live view (why it stopped, if it did)
 REC = Recorder()
 RGBREC = RgbRecorder()
 
@@ -464,7 +696,7 @@ class View:
 
 class EventView(View):
     """Event camera. evtget paints the picture (--view: 32-byte header, then one byte per pixel) and replaces
-    a RAM file VIEW_FPS times a second; here it is only turned (ROTATE, MIRROR) and made into a JPEG."""
+    a RAM file some 30 times a second; here it is only turned (the page's rotation and mirror) and made into a JPEG."""
 
     def __init__(self):
         super().__init__()
@@ -485,8 +717,8 @@ class EventView(View):
 
     @staticmethod
     def _encode(img):
-        img = np.rot90(img, -(ROTATE // 90) % 4)
-        if MIRROR:
+        img = np.rot90(img, -(int(CFG["evt_view_rotate"]) // 90) % 4)
+        if CFG["evt_view_mirror"]:
             img = img[:, ::-1]
         img = np.ascontiguousarray(img)
         out = io.BytesIO()
@@ -734,7 +966,17 @@ code,#sessions td:first-child{font-family:ui-monospace,Menlo,Consolas,monospace;
 #sensor-settings>summary{cursor:pointer;color:#4d4d4d;min-height:28px;display:list-item}
 #sensor-settings>:last-child{margin-bottom:0}
 .svc-config{display:flex;flex-wrap:wrap;gap:.6em 1em;align-items:center;color:#4d4d4d;margin-top:.2em}
-#set-fps{width:4.5em}
+.fields{display:grid;grid-template-columns:repeat(auto-fill,minmax(15.5em,1fr));gap:.45em 1.2em;align-items:end;color:#4d4d4d;margin-top:.2em}
+.fields h4{grid-column:1/-1;margin:.6em 0 0;font-size:.86em;font-weight:600;color:#4d4d4d}
+.fld{display:flex;flex-direction:column;align-items:stretch;gap:.15em;font-size:.9em}
+.fld>span::after{content:"";display:inline-block;width:.5em;height:.5em;margin-left:.4em;border-radius:50%}
+.fld.chg>span::after{background:#377e22}      /* not at its default; the hint above says what the dot means */
+.fld.chg>span{font-weight:600}
+.fld input,.fld select{width:100%;box-sizing:border-box;min-height:32px}
+.fld.chk{flex-direction:row;align-items:center;gap:.4em;min-height:32px}
+.fld.chk input{width:auto;min-height:0}
+.set-row{margin:.6em 0 0;display:flex;flex-wrap:wrap;gap:.4em .8em;align-items:center;font-size:.9em}
+.reset{background:#fff;color:#4d4d4d;border:1px solid var(--line-strong);min-height:32px}
 .hint{font-size:.85em;color:#4d4d4d;margin:.3em 0 0}
 /* recordings table, Notion-like: white sheet, faint grid, header on a light gray band, a firmer line between runs */
 table{border-collapse:separate;border-spacing:0;width:100%;background:#fff;border:1px solid var(--line);border-radius:8px;overflow:hidden}
@@ -785,20 +1027,18 @@ tbody tr:hover td{background:var(--fill)}
 <p id="banner" hidden></p>
 <details id="sensor-settings">
 <summary id="set-summary">Show settings</summary>
+<p class="hint">A change is kept on the Pi, shows in the live view within a few seconds (that camera's view restarts) and is used by the next recording, which saves it in its <code>run.json</code>. Settings cannot be changed while recording. A dot marks a setting that is not at its default.</p>
 <div id="rgb-settings" hidden>
 <h3>RGB camera</h3>
-<form class="svc-config" onsubmit="return false">
-<label>Images saved per second <input id="set-fps" type="number" min="1" max="30" step="1"></label>
-<label>Image size <select id="set-size">
-<option value="507x380">507 &times; 380 (small files)</option>
-<option value="1014x760">1014 &times; 760 (default)</option>
-<option value="2028x1520">2028 &times; 1520 (most detail, large files)</option>
-</select></label>
-<span id="set-msg" class="muted"></span>
-</form>
-<p class="hint">The camera itself always runs at 30 frames per second; this sets how many of them are saved (1 to 30). A change applies to the next recording and cannot be made while recording.</p>
+<form id="f-rgb" class="fields" onsubmit="return false"></form>
+<p class="set-row"><button type="button" id="reset-rgb" class="reset">RGB camera back to defaults</button> <span id="msg-rgb" class="muted" role="status"></span></p>
+<p class="hint" id="detect-hint">Object detection runs on the camera's own chip and finds everyday things (person, car, chair, bottle and so on). The Pi only reads the short list of objects, so it adds almost no work or heat to the Pi. The boxes are drawn here in the page; saved images stay clean, and the objects of each saved image go to <code>detections.csv</code>. The camera loads the model each time its view starts, which takes longer than a normal start.</p>
+<p class="hint">The camera itself always runs at about 30 frames per second; "images saved per second" sets how many of them are saved (1 to 30). Manual exposure fixes the exposure time and the gain: a short time gives less blur while walking, more gain gives a brighter and noisier picture. The exposure time cannot be longer than one camera frame.</p>
 </div>
 <h3>Event camera</h3>
+<form id="f-evt" class="fields" onsubmit="return false"></form>
+<p class="set-row"><button type="button" id="reset-evt" class="reset">Event camera back to defaults</button> <span id="msg-evt" class="muted" role="status"></span></p>
+<p class="hint">Biases are the sensor's own tuning numbers (ranges from <span id="limits-from">&hellip;</span>). Raising <code>bias_diff_on</code> or <code>bias_diff_off</code> needs a larger brightness change for an event (fewer events, less noise); raising <code>bias_refr</code> changes how soon a pixel can fire again; <code>bias_hpf</code> and <code>bias_fo</code> filter slow drift and fast noise; <code>bias_diff</code> is the reference level and is normally left alone. Keep one set of biases for a whole study. A region of interest makes the camera report only the events inside (or outside) one window. The data format changes the files: use EVT3 unless the software reading them needs another.</p>
 <p class="hint">The event camera has no frames per second: it reports every brightness change as it happens, up to <span id="erc">&hellip;</span> events per second. After each recording, <code>sync.csv</code> lists for every RGB image the event data recorded at that moment.</p>
 </details>
 </section>
@@ -842,7 +1082,7 @@ const $=id=>document.getElementById(id);let recording=false,lastSet='';
 // (LIVE.delay) and are drawn on a steady clock, so uneven arrival over Wi-Fi does not show; both views use
 // the same clock, so they stay in step. LIVE.base = smallest (arrival time - camera time) seen = the fastest trip.
 const OLD=!(window.ReadableStream&&window.createImageBitmap&&window.AbortController);   // then: plain MJPEG in an <img>
-const LIVE={base:null,delay:.12,last:0,views:{}};
+const LIVE={base:null,delay:.12,last:0,views:{},showDet:true};
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 function mkView(name,id){const v={name,el:$(id),on:false,q:[],late:[],shown:0,fps:0,ctl:null,ctx:null,seen:0};LIVE.views[name]=v;
  if(OLD){const im=document.createElement('img');im.id=id;im.alt=v.el.getAttribute('aria-label');im.hidden=v.el.hidden;v.el.replaceWith(im);v.el=im;}
@@ -851,10 +1091,20 @@ function setView(name,on){const v=LIVE.views[name];if(v.on===on)return;v.on=on;
  if(OLD){if(on)v.el.src='/stream/'+name+'?'+Date.now();else v.el.removeAttribute('src');}
  else if(!on&&v.ctl)v.ctl.abort();}
 function drop(v){for(const f of v.q)f.bmp.close();v.q=[];v.late=[];}
-function arrive(v,t,a,bmp){const d=a-t;   // t: camera time, a: arrival time (both seconds, different clocks)
+function dets(j){   // the objects found in a frame: in the JPEG's first comment, after the frame's time (see rgbget_pi)
+ if(j.length<8||j[2]!==0xFF||j[3]!==0xFE)return null;const n=(j[4]<<8)|j[5],txt=new TextDecoder().decode(j.subarray(6,4+n)),i=txt.indexOf(' det=');
+ if(i<0)return null;try{return JSON.parse(txt.slice(i+5));}catch(x){return null;}}
+function drawDets(ctx,c,list){const lw=Math.max(2,c.width/220),fs=Math.max(12,Math.round(c.width/30));
+ ctx.save();ctx.lineWidth=lw;ctx.font='600 '+fs+'px "Avenir Next",Avenir,-apple-system,"Segoe UI",Roboto,Arial,sans-serif';ctx.textBaseline='top';
+ for(const [label,score,x,y,w,h] of list){const X=x*c.width,Y=y*c.height,Wd=w*c.width,Hd=h*c.height,t=label+' '+Math.round(score*100)+'%';
+  ctx.strokeStyle='#fff';ctx.lineWidth=lw*2;ctx.strokeRect(X,Y,Wd,Hd);ctx.strokeStyle='#377e22';ctx.lineWidth=lw;ctx.strokeRect(X,Y,Wd,Hd);   // green on a white edge: seen on any picture
+  const tw=ctx.measureText(t).width+fs*.6,ty=Y>=fs*1.4?Y-fs*1.4:Y;ctx.fillStyle='#377e22';ctx.fillRect(X-lw/2,ty,tw,fs*1.4);
+  ctx.fillStyle='#fff';ctx.fillText(t,X-lw/2+fs*.3,ty+fs*.2);}
+ ctx.restore();}
+function arrive(v,t,a,bmp,det){const d=a-t;   // t: camera time, a: arrival time (both seconds, different clocks)
  LIVE.base=LIVE.base===null?d:Math.min(d,LIVE.base+Math.min(1,a-LIVE.last)*5e-4);LIVE.last=a;   // creeps up 0.5 ms/s: follows clock drift
  v.late.push(d-LIVE.base);if(v.late.length>150)v.late.shift();
- v.q.push({t,bmp});while(v.q.length>90)v.q.shift().bmp.close();}
+ v.q.push({t,bmp,det});while(v.q.length>90)v.q.shift().bmp.close();}
 async function pump(v){for(;;){
  if(!v.on||document.hidden){await sleep(250);continue;}
  v.ctl=new AbortController();v.seen=performance.now();   // seen: when data last came (ms)
@@ -866,14 +1116,14 @@ async function pump(v){for(;;){
    while(buf.length>=12){const dv=new DataView(buf.buffer,buf.byteOffset,12),t=dv.getFloat64(0,true),n=dv.getUint32(8,true);
     if(buf.length<12+n)break;
     const jpg=buf.slice(12,12+n);buf=buf.subarray(12+n);
-    if(n)arrive(v,t,a,await createImageBitmap(new Blob([jpg],{type:'image/jpeg'})));}}
+    if(n)arrive(v,t,a,await createImageBitmap(new Blob([jpg],{type:'image/jpeg'})),v.name==='rgb'?dets(jpg):null);}}
  }catch(x){}
  drop(v);await sleep(1000);}}
 function draw(){const T=LIVE.base===null?-1:performance.now()/1000-LIVE.base-LIVE.delay;   // camera time to show now
  for(const v of Object.values(LIVE.views)){let f=null;
   while(v.q.length&&v.q[0].t<=T){if(f)f.bmp.close();f=v.q.shift();}
   if(f){const c=v.el;if(c.width!==f.bmp.width||c.height!==f.bmp.height){c.width=f.bmp.width;c.height=f.bmp.height;}
-   v.ctx.drawImage(f.bmp,0,0);f.bmp.close();v.shown++;}}
+   v.ctx.drawImage(f.bmp,0,0);f.bmp.close();v.shown++;if(f.det&&f.det.length&&LIVE.showDet)drawDets(v.ctx,c,f.det);}}
  requestAnimationFrame(draw);}
 function tune(){let want=0;   // once a second: frames shown per second; delay = how late frames arrive (95 % of them) + 40 ms
  for(const v of Object.values(LIVE.views)){v.fps=v.shown;v.shown=0;
@@ -895,14 +1145,81 @@ function stat(id,text,cls){const e=$(id);e.textContent=text;e.className='st'+(cl
 async function post(u){try{return await fetch(u,{method:'POST'});}catch(x){return {ok:false,json:async()=>({})};}}
 $('btn-start').onclick=async()=>{$('btn-start').disabled=true;await post('/api/start');await poll();loadRecs();};
 $('btn-stop').onclick=async()=>{$('btn-stop').disabled=true;pill('p-state','Stopping…','warn');await post('/api/stop');await poll();loadRecs();setTimeout(loadRecs,4000);};
-async function saveSettings(){const q=new URLSearchParams({record_rgb:$('sel-rgb').checked?1:0,rgb_fps:$('set-fps').value,rgb_size:$('set-size').value});
- const r=await post('/api/settings?'+q);let m='saved';if(!r.ok){m='not saved';try{m=(await r.json()).error||m;}catch(x){}}
- $('set-msg').textContent=m;lastSet='';poll();}
-['sel-rgb','set-fps','set-size'].forEach(i=>$(i).onchange=saveSettings);
-function showSettings(s,rgbOk){const key=JSON.stringify(s)+rgbOk+recording;if(key===lastSet)return;lastSet=key;
- $('sel-rgb').checked=s.record_rgb&&rgbOk;$('sel-rgb').disabled=recording||!rgbOk;
- $('set-fps').value=s.rgb_fps;$('set-size').value=s.rgb_size;$('set-fps').disabled=$('set-size').disabled=recording;
- $('set-summary').textContent=rgbOk?('Show settings (RGB: '+s.rgb_fps+' images/s at '+s.rgb_size.replace('x',' × ')+')'):'Show settings';}
+// Camera settings. One entry per setting: g = camera, k = the server's key, l = label, t = kind (num, sel, chk),
+// o = choices [value, text], u = unit, step, mul = shown value x mul is what is sent, show = when it is offered.
+// An entry with h is a sub-heading.
+const AUTO=s=>s.rgb_exposure==='auto',MAN=s=>s.rgb_exposure==='manual',WB=s=>s.rgb_awb==='manual',ROI=s=>s.evt_roi!=='off';
+const FIELDS=[
+ {g:'rgb',h:'What is saved'},
+ {g:'rgb',k:'rgb_fps',l:'Images saved per second',t:'num',step:1},
+ {g:'rgb',k:'rgb_size',l:'Image size',t:'sel',o:[['507x380','507 × 380 (small files)'],['1014x760','1014 × 760'],['2028x1520','2028 × 1520 (most detail, large files)']]},
+ {g:'rgb',k:'rgb_format',l:'File format',t:'sel',o:[['jpg','JPG'],['png','PNG (no loss, about 6 times larger)']]},
+ {g:'rgb',k:'rgb_quality',l:'JPG quality (50 to 100)',t:'num',step:1,show:s=>s.rgb_format==='jpg'},
+ {g:'rgb',k:'rgb_rotate',l:'Rotation',t:'sel',o:[['0','0° (as mounted)'],['180','180° (upside down)']]},
+ {g:'rgb',h:'Exposure'},
+ {g:'rgb',k:'rgb_exposure',l:'Exposure',t:'sel',o:[['auto','Automatic'],['manual','Manual (fixed time and gain)']]},
+ {g:'rgb',k:'rgb_exposure_mode',l:'Automatic prefers',t:'sel',o:[['short','Short times (less blur)'],['normal',"The camera's normal choice"]],show:AUTO},
+ {g:'rgb',k:'rgb_ev',l:'Brighter or darker (stops)',t:'num',step:.25,show:AUTO},
+ {g:'rgb',k:'rgb_exposure_ms',l:'Exposure time (ms)',t:'num',step:.1,show:MAN},
+ {g:'rgb',k:'rgb_gain',l:'Gain',t:'num',step:.1,show:MAN},
+ {g:'rgb',h:'Colour and look'},
+ {g:'rgb',k:'rgb_awb',l:'White balance',t:'sel',o:[['auto','Automatic'],['daylight','Daylight'],['cloudy','Cloudy'],['indoor','Indoor'],['fluorescent','Fluorescent light'],['tungsten','Tungsten light'],['incandescent','Incandescent light'],['manual','Manual (red and blue gain)']]},
+ {g:'rgb',k:'rgb_red_gain',l:'Red gain',t:'num',step:.05,show:WB},
+ {g:'rgb',k:'rgb_blue_gain',l:'Blue gain',t:'num',step:.05,show:WB},
+ {g:'rgb',k:'rgb_brightness',l:'Brightness (-1 to 1)',t:'num',step:.05},
+ {g:'rgb',k:'rgb_contrast',l:'Contrast (1 = unchanged)',t:'num',step:.1},
+ {g:'rgb',k:'rgb_saturation',l:'Saturation (1 = unchanged)',t:'num',step:.1},
+ {g:'rgb',k:'rgb_sharpness',l:'Sharpness (1 = unchanged)',t:'num',step:.1},
+ {g:'rgb',h:'Object detection (run by the camera itself)'},
+ {g:'rgb',k:'rgb_detect',l:'Detection',t:'sel',dyn:1},
+ {g:'rgb',k:'rgb_detect_min',l:'Lowest confidence (0.05 to 0.95)',t:'num',step:.05,show:s=>s.rgb_detect!=='off'},
+ {g:'rgb',k:'rgb_detect_max',l:'Most objects per image',t:'num',step:1,show:s=>s.rgb_detect!=='off'},
+ {g:'rgb',k:'rgb_detect_show',l:'Show detections in the live view',t:'chk',show:s=>s.rgb_detect!=='off'},
+ {g:'evt',h:'Event rate'},
+ {g:'evt',k:'evt_erc',l:'Rate cap (million events/s, 0 = none)',t:'num',step:.1,mul:1e6},
+ {g:'evt',h:'Biases'},
+ {g:'evt',k:'evt_bias_diff_on',l:'bias_diff_on (brighter)',t:'num',step:1},
+ {g:'evt',k:'evt_bias_diff_off',l:'bias_diff_off (darker)',t:'num',step:1},
+ {g:'evt',k:'evt_bias_refr',l:'bias_refr (fire again)',t:'num',step:1},
+ {g:'evt',k:'evt_bias_hpf',l:'bias_hpf (slow drift)',t:'num',step:1},
+ {g:'evt',k:'evt_bias_fo',l:'bias_fo (fast noise)',t:'num',step:1},
+ {g:'evt',k:'evt_bias_diff',l:'bias_diff (reference)',t:'num',step:1},
+ {g:'evt',h:'Region of interest'},
+ {g:'evt',k:'evt_roi',l:'Events kept',t:'sel',o:[['off','From the whole sensor'],['inside','Only inside a window'],['outside','Only outside a window']]},
+ {g:'evt',k:'evt_roi_x',l:'Window left (pixels)',t:'num',step:1,show:ROI},
+ {g:'evt',k:'evt_roi_y',l:'Window top (pixels)',t:'num',step:1,show:ROI},
+ {g:'evt',k:'evt_roi_w',l:'Window width (pixels)',t:'num',step:1,show:ROI},
+ {g:'evt',k:'evt_roi_h',l:'Window height (pixels)',t:'num',step:1,show:ROI},
+ {g:'evt',h:'Data and live view'},
+ {g:'evt',k:'evt_format',l:'Data format',t:'sel',o:[['evt3','EVT3 (default, smallest)'],['evt21','EVT2.1'],['evt2','EVT2']]},
+ {g:'evt',k:'evt_view_rotate',l:'Live view rotation',t:'sel',o:[['0','0°'],['90','90°'],['180','180°'],['270','270°']]},
+ {g:'evt',k:'evt_view_fps',l:'Live view pictures per second',t:'num',step:1},
+ {g:'evt',k:'evt_view_mirror',l:'Mirror the live view',t:'chk'}];
+for(const g of ['rgb','evt'])$('f-'+g).innerHTML=FIELDS.filter(f=>f.g===g).map(f=>f.h?'<h4>'+esc(f.h)+'</h4>':
+ f.t==='chk'?'<label class="fld chk" id="w-'+f.k+'"><input type="checkbox" id="s-'+f.k+'"><span>'+esc(f.l)+'</span></label>':
+ '<label class="fld" id="w-'+f.k+'"><span>'+esc(f.l)+'</span>'+(f.t==='sel'?'<select id="s-'+f.k+'">'+(f.o||[]).map(o=>'<option value="'+esc(o[0])+'">'+esc(o[1])+'</option>').join('')+'</select>':
+ '<input id="s-'+f.k+'" type="number" inputmode="decimal" step="'+f.step+'">')+'</label>').join('');
+function shown(f,v){return f.t==='chk'?!!v:(f.t==='num'?String(+(v/(f.mul||1)).toFixed(4)):String(v));}
+async function saveSettings(q,g){const r=await post('/api/settings?'+new URLSearchParams(q));let m='Saved. The live view shows it in a few seconds.';
+ if(!r.ok){m='Not saved';try{m='Not saved: '+((await r.json()).error||'no connection');}catch(x){}}
+ if(g)$('msg-'+g).textContent=m;lastSet='';poll();}
+$('sel-rgb').onchange=()=>saveSettings({record_rgb:$('sel-rgb').checked?1:0});
+for(const f of FIELDS)if(f.k)$('s-'+f.k).onchange=e=>{const el=e.target;
+ saveSettings({[f.k]:f.t==='chk'?(el.checked?1:0):(f.t==='num'?(el.value===''?'':+(el.value*(f.mul||1)).toFixed(6)):el.value)},f.g);};
+for(const g of ['rgb','evt'])$('reset-'+g).onclick=()=>saveSettings({reset:g},g);
+function showSettings(s,spec,lim,rgbOk){const key=JSON.stringify([s,spec,lim,rgbOk,recording]);if(key===lastSet)return;lastSet=key;
+ $('sel-rgb').checked=s.record_rgb&&rgbOk;$('sel-rgb').disabled=recording||!rgbOk;let n=0;
+ for(const f of FIELDS){if(!f.k)continue;const el=$('s-'+f.k),w=$('w-'+f.k),sp=Object.assign({},spec[f.k]),on=!f.show||f.show(s);
+  if(f.k==='rgb_exposure_ms'&&lim.exposure_ms)[sp.lo,sp.hi]=lim.exposure_ms;      // the camera's own range, once it runs
+  if(f.k==='rgb_gain'&&lim.gain)[sp.lo,sp.hi]=lim.gain;
+  if(f.dyn&&el.dataset.o!==String(sp.choices)){el.dataset.o=String(sp.choices);   // choices from the Pi: the models found there
+   el.innerHTML=sp.choices.map(o=>'<option value="'+esc(o)+'">'+esc(o==='off'?'Off':o==='fake'?'Made-up objects (test)':o.replace(/^imx500_network_|_pp[.]rpk$/g,'').replace(/_/g,' '))+'</option>').join('');}
+  if(f.t==='num'&&sp.lo!=null){el.min=sp.lo/(f.mul||1);el.max=sp.hi/(f.mul||1);el.title=(sp.lo/(f.mul||1))+' to '+(sp.hi/(f.mul||1))+', default '+shown(f,sp.default);}
+  if(document.activeElement!==el){if(f.t==='chk')el.checked=!!s[f.k];else el.value=shown(f,s[f.k]);}
+  el.disabled=recording;w.hidden=!on;const chg=shown(f,s[f.k])!==shown(f,sp.default);w.classList.toggle('chg',chg);
+  if(chg&&on&&(f.g!=='rgb'||rgbOk))n++;}
+ for(const g of ['rgb','evt'])$('reset-'+g).disabled=recording;
+ $('set-summary').textContent='Show settings ('+(rgbOk?'RGB: '+s.rgb_fps+' images/s at '+s.rgb_size.replace('x',' × ')+' · ':'')+(n?n+(n>1?' settings':' setting')+' changed from default':'all at default')+')';}
 async function poll(){let s;try{s=await (await fetch('/api/status')).json();}catch(x){pill('p-state','No connection','warn');return;}
  recording=s.mode==='recording';const r=s.rgb,e=s.evt||{},q=r.status||{};
  pill('p-state',recording?('Recording '+fmtS(s.elapsed_s)):(s.mode==='live'?'':'Event camera off'),recording?'rec':(s.mode==='live'?'live':'warn'));
@@ -921,18 +1238,18 @@ async function poll(){let s;try{s=await (await fetch('/api/status')).json();}cat
  if(r.available){const on=r.mode!=='off',im=LIVE.views.rgb.el;im.hidden=!on;$('ph-rgb').hidden=on;setView('rgb',on);
   if(q.size)im.style.aspectRatio=q.size[0]+'/'+q.size[1];
   stat('st-rgb',r.mode==='recording'?'Recording':(r.mode==='live'?(recording?'Live, not recorded':'Live'):'Off'),r.mode==='recording'?'running':(r.mode==='live'?'live':''));
-  const exp=q.exposure_ms!=null?' · exposure '+q.exposure_ms.toFixed(1)+' ms':'';
+  const exp=(q.exposure_ms!=null?' · exposure '+q.exposure_ms.toFixed(1)+' ms':'')+(q.gain!=null?' · gain '+q.gain.toFixed(1):'')+(q.detect?(q.detect.on?' · detection: '+q.detect.objects+(q.detect.objects===1?' object':' objects'):' · detection not running'):'')+((q.notes||[]).length?' · note: '+q.notes.join('; '):'');
   $('note-rgb').textContent=(r.mode==='recording'?((q.saved??0)+' images · '+(q.save_fps??'')+'/s · '+(q.mb_written??0).toFixed(0)+' MB · dropped '+(q.dropped??0)+exp):
    (r.mode==='live'?((q.size?q.size[0]+' × '+q.size[1]:'')+exp):''))+(on?viewNote('rgb'):'');
   $('ph-rgb').textContent=r.error||'not running';}
- showSettings(s.settings,r.available);$('erc').textContent=s.erc>0?(s.erc/1e6)+' million':'an unlimited number of';}
+ LIVE.showDet=!!s.settings.rgb_detect_show;showSettings(s.settings,s.spec,q.limits||{},r.available);$('limits-from').textContent=s.limits_from;$('erc').textContent=s.erc>0?(s.erc/1e6)+' million':'an unlimited number of';}
 function stateTag(t){t=String(t??'');   // done: green; recording: solid red; stopped early or dropped data: red; sync counts: gray
  const c=t==='done'?'ok':(t==='recording'?'rec':(/stopped|dropped|failed/.test(t)?'warn':''));return '<span class="tag'+(c?' '+c:'')+'">'+esc(t)+'</span>';}
 async function loadRecs(){let r;try{r=await (await fetch('/api/recordings')).json();}catch(x){return;}
  $('sessions-empty').hidden=r.length>0;$('dl-latest').hidden=!r.some(x=>x.state!=='recording');
  $('sessions').querySelector('tbody').innerHTML=r.map((x,i)=>{const first=!i||r[i-1].group!==x.group;   // rows of one run share a group
   return '<tr'+(first?' class="run"':'')+'><td>'+esc(x.name)+'</td><td>'+fmtT(x.started_ms)+'</td><td>'+(fmtT(x.finished_ms).slice(0,10)===fmtT(x.started_ms).slice(0,10)?fmtT(x.finished_ms).slice(11):fmtT(x.finished_ms))+'</td><td class="num">'+fmtS(x.duration_s)+'</td><td class="num">'+(x.files??'')+'</td><td class="num">'+(x.size_mb??'')+' MB</td><td>'+stateTag(x.state)+'</td><td>'+
-  (x.state==='recording'||!first?'':'<a href="/download/'+encodeURIComponent(x.group)+'.tar">Download</a>')+'</td></tr>';}).join('');}
+  (x.state==='recording'||!first?'':'<a href="/download/'+encodeURIComponent(x.group)+'.tar">Download</a> · <a href="/api/run/'+encodeURIComponent(x.group)+'" target="_blank" rel="noopener" title="The settings this recording was made with (its run.json files)">Settings</a>')+'</td></tr>';}).join('');}
 setInterval(poll,1000);setInterval(loadRecs,10000);poll();loadRecs();
 </script></body></html>"""
 
@@ -963,9 +1280,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._send(200, {"mode": REC.mode, "group": REC.group, "elapsed_s": el, "error": REC.error,
                                     "evt": evt_status(), "power": power_status(), "sys": system_status(),
                                     "events_in_view": VIEW.events_in_view,
-                                    "view_error": "" if EVT_PAINTS["ok"] else VIEW_OFF_NOTE,
-                                    "settings": RGBREC.public(), "erc": ERC,
-                                    "rgb": {"available": RGBREC.available(), "want": RGBREC.want, "mode": RGBREC.mode,
+                                    "view_error": " · ".join(n for n in (
+                                        "" if EVT_PAINTS["ok"] else VIEW_OFF_NOTE,
+                                        ROI_OFF_NOTE if CFG["evt_roi"] != "off" and not EVT_ROI["ok"] else "") if n),
+                                    "settings": CFG.get(), "spec": CFG.public_spec(), "erc": CFG["evt_erc"],
+                                    "limits_from": CFG.limits_from,
+                                    "rgb": {"available": RGBREC.available(), "want": CFG["record_rgb"], "mode": RGBREC.mode,
                                             "error": RGBREC.error,
                                             "status": rgb_status() if RGBREC.mode != "off" else {}}})
         if self.path == "/api/recordings":
@@ -981,6 +1301,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._stream(VIEW)
         if self.path.split("?")[0] == "/stream/rgb":
             return self._stream(RGBVIEW)
+        m = re.fullmatch(r"/api/run/(g[0-9T]+Z?)", self.path)
+        if m:                                              # what one recording was made with (its run.json files)
+            g = DATA / m.group(1)
+            if not g.is_dir():
+                return self._send(404, {"error": "no such recording"})
+            out = {"run.json": read_json(g / "run.json")}
+            for sensor in ("evt", "rgb"):
+                d = pisync.sensor_dir(g, sensor)
+                if d is not None:
+                    out["%s/run.json" % d.name] = read_json(d / "run.json")
+            return self._send(200, json.dumps(out, indent=2))
         if self.path == "/download/latest.tar":
             done = [g.name for g in groups() if not (REC.mode == "recording" and REC.group == g.name)]
             return self._download(done[0]) if done else self._send(404, {"error": "no recordings yet"})
@@ -998,13 +1329,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if url.path == "/api/settings":
             if REC.mode == "recording":
                 return self._send(409, {"error": "stop the recording first"})
-            q = {k: v[0] for k, v in urllib.parse.parse_qs(url.query).items()}
+            q = {k: v[0] for k, v in urllib.parse.parse_qs(url.query, keep_blank_values=True).items()}
             try:
-                RGBREC.change(want=(q["record_rgb"] == "1") if "record_rgb" in q else None,
-                              fps=q.get("rgb_fps"), size=q.get("rgb_size"))
+                restart = CFG.change(q, reset=q.pop("reset", None))
             except ValueError as e:
                 return self._send(400, {"error": str(e)})
-            return self._send(200, RGBREC.public())
+            if "evt" in restart:                          # the live views show the new settings at once
+                REC.start_live()
+            if "rgb" in restart:
+                RGBREC.start_live()
+            return self._send(200, CFG.get())
         return self._send(404, {"error": "not found"})
 
     def _open_stream(self, ctype):
@@ -1075,7 +1409,8 @@ def main():
     if os.path.exists(SETUP):
         subprocess.run([SETUP], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
     EVT_DEV["path"] = find_evt_device()
-    EVT_PAINTS["ok"] = evtget_paints()
+    EVT_PAINTS["ok"], EVT_ROI["ok"] = evtget_can()
+    CFG.ask_camera()
     if not EVT_PAINTS["ok"]:
         print(VIEW_OFF_NOTE, flush=True)
     threading.Thread(target=VIEW.run, daemon=True).start()
@@ -1094,7 +1429,7 @@ def main():
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)
     print("DalilSENSE dashboard on port %d (data in %s, event camera %s format %s, RGB camera %s)" % (
-        PORT, DATA, EVT_DEV["path"] or "/dev/video0 (default)", FORMAT, ("%s at %s images/s" % (RGBREC.size, RGBREC.fps)) if RGBREC.available() else "off"), flush=True)
+        PORT, DATA, EVT_DEV["path"] or "/dev/video0 (default)", CFG["evt_format"], ("%s at %g images/s" % (CFG["rgb_size"], CFG["rgb_fps"])) if RGBREC.available() else "off"), flush=True)
     Server(("0.0.0.0", PORT), Handler).serve_forever()
 
 

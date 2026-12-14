@@ -9,6 +9,7 @@
  *
  *   evtget -o DIR [-s SECONDS] [-d /dev/video0] [-f auto|evt21|evt3|evt2] [--set-format evt3]
  *          [--view /dev/shm/evtget_view.bin] [--preview /dev/shm/evtget_latest.bin]
+ *          [--ctrl bias_diff_on=35] [--erc 2000000] [--roi X,Y,W,H [--roni] | --roi off]
  *          [--min-free-gb 2] [--ring-mb 256] [-q]
  *   evtget -l --view /dev/shm/evtget_view.bin           # live only, nothing saved
  *
@@ -186,6 +187,55 @@ static int erc_apply(int fd, uint32_t en_id, uint32_t rate_id, int enable, int64
     return xioctl(fd, VIDIOC_S_EXT_CTRLS, &cs);
 }
 
+/* Region of interest. The GenX320 driver's "roi_set" control is a block of its own kind: a count and up to
+ * 18 windows (struct roi_set in the driver's drivers/api.h, prophesee-ai/linux-sensor-drivers). The camera
+ * then reports events only from inside the window, or with "roi_roni" = 1 only from outside it. The driver
+ * keeps the block and writes it to the sensor at every stream start, so it is set before streaming.
+ * A count of 0 switches the region off. Returns a short status; never fatal: a driver whose block has
+ * another size is left alone. */
+struct psee_roi { uint32_t x, y, width, height; };
+struct psee_roi_set { uint32_t n; struct psee_roi rois[18]; };
+
+static const char *roi_apply(int fd, int on, uint32_t x, uint32_t y, uint32_t w, uint32_t h, int roni) {
+    struct v4l2_query_ext_ctrl q;
+    uint32_t set_id = 0, roni_id = 0, roni_type = 0;
+    memset(&q, 0, sizeof q);
+    q.id = V4L2_CTRL_FLAG_NEXT_CTRL | V4L2_CTRL_FLAG_NEXT_COMPOUND;
+    while (fd >= 0 && xioctl(fd, VIDIOC_QUERY_EXT_CTRL, &q) == 0) {
+        if (!strcmp(q.name, "roi_set")) {
+            if (q.elem_size != sizeof(struct psee_roi_set) || q.elems != 1) return "failed: this driver's roi_set has another layout";
+            set_id = q.id;
+        } else if (!strcmp(q.name, "roi_roni")) {
+            roni_id = q.id;
+            roni_type = q.type;
+        }
+        q.id |= V4L2_CTRL_FLAG_NEXT_CTRL | V4L2_CTRL_FLAG_NEXT_COMPOUND;
+    }
+    if (!set_id) return "failed: camera has no roi_set control";
+    if (roni_id) {
+        if (ctrl_set(fd, roni_id, roni_type, on && roni)) return "failed to set roi_roni";
+    } else if (on && roni) {
+        return "failed: camera has no roi_roni control";
+    }
+    struct psee_roi_set rs;
+    struct v4l2_ext_control c;
+    struct v4l2_ext_controls cs;
+    memset(&rs, 0, sizeof rs);
+    memset(&c, 0, sizeof c);
+    memset(&cs, 0, sizeof cs);
+    if (on) {
+        rs.n = 1;
+        rs.rois[0].x = x; rs.rois[0].y = y; rs.rois[0].width = w; rs.rois[0].height = h;
+    }
+    c.id = set_id;
+    c.size = sizeof rs;
+    c.ptr = &rs;
+    cs.count = 1;
+    cs.controls = &c;
+    if (xioctl(fd, VIDIOC_S_EXT_CTRLS, &cs)) return on ? "failed to set the window" : "failed to switch off";
+    return on ? (roni ? "set: events outside the window only" : "set: events inside the window only") : "off";
+}
+
 /* Find a control by name; returns 0 and fills id/type, or -1. */
 static int ctrl_find(int fd, const char *name, uint32_t *id, uint32_t *type) {
     struct v4l2_queryctrl q;
@@ -316,6 +366,8 @@ static void usage(const char *argv0) {
             "  --no-header        events.raw without the text header\n"
             "  --erc RATE         cap the camera at RATE events/s (0 = no cap); applied after streaming starts\n"
             "  --ctrl NAME=VALUE  set a camera control first (repeatable), e.g. --ctrl bias_diff_on=35\n"
+            "  --roi X,Y,W,H      region of interest: only events from this window (X+W and Y+H at most 319); --roi off = whole sensor\n"
+            "  --roni             with --roi: drop the events inside the window instead (region of non-interest)\n"
             "  -q                 quiet\n"
             "  -H, -w PORT        accepted for the dashboard; ignored\n",
             argv0, argv0);
@@ -330,6 +382,9 @@ int main(int argc, char **argv) {
     const char *ctrls[32];
     long long erc_req = -1;
     int nctrls = 0;
+    const char *roi_arg = NULL;
+    unsigned roi_x = 0, roi_y = 0, roi_w = 0, roi_h = 0;
+    int roi_on = 0, roni = 0;
 
     static const struct option longopts[] = {
         {"set-format", required_argument, 0, 1}, {"preview", required_argument, 0, 2},
@@ -337,7 +392,8 @@ int main(int argc, char **argv) {
         {"no-header", no_argument, 0, 5},        {"buffers", required_argument, 0, 6},
         {"ctrl", required_argument, 0, 7},        {"erc", required_argument, 0, 8},
         {"status", required_argument, 0, 9},     {"view", required_argument, 0, 10},
-        {"view-fps", required_argument, 0, 11},
+        {"view-fps", required_argument, 0, 11},  {"roi", required_argument, 0, 12},
+        {"roni", no_argument, 0, 13},
         {"help", no_argument, 0, 'h'},           {0, 0, 0, 0}};
     int c;
     while ((c = getopt_long(argc, argv, "o:s:d:f:lqHw:h", longopts, NULL)) != -1) {
@@ -360,6 +416,8 @@ int main(int argc, char **argv) {
         case 9: status_path = optarg; break;
         case 10: view_path = optarg; break;
         case 11: view_fps = atof(optarg); break;
+        case 12: roi_arg = optarg; break;
+        case 13: roni = 1; break;
         default: usage(argv[0]); return c == 'h' ? 0 : 2;
         }
     }
@@ -367,6 +425,15 @@ int main(int argc, char **argv) {
     if (nbufs < 2 || nbufs > MAX_BUFS) nbufs = 8;
     if (!(view_fps >= 1 && view_fps <= 120)) { fprintf(stderr, "error: --view-fps must be between 1 and 120\n"); return 2; }
     if (ring_mb < 16) ring_mb = 16;
+    if (roi_arg && strcmp(roi_arg, "off")) {
+        char extra;
+        if (sscanf(roi_arg, "%u,%u,%u,%u%c", &roi_x, &roi_y, &roi_w, &roi_h, &extra) != 4 || !roi_w || !roi_h ||
+            roi_x + roi_w > (unsigned)(SENSOR_W - 1) || roi_y + roi_h > (unsigned)(SENSOR_H - 1)) {
+            fprintf(stderr, "error: --roi wants X,Y,W,H with W and H at least 1, X+W and Y+H at most %d, or 'off'; got '%s'\n", SENSOR_W - 1, roi_arg);
+            return 2;
+        }
+        roi_on = 1;
+    }
 
     /* --- camera format: set it (optional) and find out what it is --- */
     char subdev[64] = "";
@@ -391,6 +458,11 @@ int main(int argc, char **argv) {
         name[eq - ctrls[k]] = 0;
         if (ctrl_find(sfd, name, &cid, &ctype)) { fprintf(stderr, "error: camera has no control '%s' (see v4l2-ctl -d %s -l)\n", name, subdev[0] ? subdev : "/dev/v4l-subdevN"); return 2; }
         if (ctrl_set(sfd, cid, ctype, strtoll(eq + 1, NULL, 0))) { fprintf(stderr, "error: cannot set %s: %s\n", ctrls[k], strerror(errno)); return 1; }
+    }
+    const char *roi_status = "not requested";
+    if (roi_arg) {
+        roi_status = roi_apply(sfd, roi_on, roi_x, roi_y, roi_w, roi_h, roni);
+        if (!quiet || strncmp(roi_status, "failed", 6) == 0) fprintf(stderr, "evtget: region of interest %s: %s\n", roi_arg, roi_status);
     }
     if (!strcmp(fmt_arg, "auto")) {
         struct v4l2_control ctl = {.id = fmt_id};
@@ -682,6 +754,12 @@ int main(int argc, char **argv) {
                     frame_bytes, req.count, ring_mb);
             fprintf(j, "  \"erc_requested\": %lld,\n  \"erc_status\": ", erc_req);
             json_str(j, erc_status);
+            fprintf(j, ",\n  \"roi_requested\": ");
+            json_str(j, roi_arg ? roi_arg : "not requested");
+            fprintf(j, ",\n  \"roi_keeps\": ");
+            json_str(j, !roi_on ? "whole sensor" : (roni ? "outside the window" : "inside the window"));
+            fprintf(j, ",\n  \"roi_status\": ");
+            json_str(j, roi_status);
             fprintf(j, ",\n");
             fprintf(j, "  \"min_free_gb\": %.1f,\n  \"throttled_start\": ", min_free_gb);
             json_str(j, throttled_start);
