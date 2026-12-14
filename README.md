@@ -14,49 +14,33 @@ Plan and decisions: `docs/ADR-001-pi5-event-camera-wearable.md`; data size: `doc
 | `docs` | ADR-001 (plan), ADR-002 (data size) |
 | `data` | Recordings, one folder per recording (below) |
 
-## Progress
+## What we have built
 
-### Friday, Dec 11 (from 08:00): the device records
+- **Recorder.** `evtget` (C) records the event camera to `events.raw` + `frames.csv` with no dropped buffers. `rgbget_pi.py` records the RGB camera on the same kernel clock. After Stop, `sync-<group>/sync.csv` pairs every RGB image with the event data of that moment.
+- **Dashboard** at `http://ershadpi.local` (boot service): Start/Stop from a phone, both live views at about 30 frames/s, every camera setting on the page, object detection on the RGB camera's chip (off by default), named recordings with one-click downloads, and power, temperature, Wi-Fi and disk status.
+- **Cases.** `Case Body Pi5` (115 × 100 mm) and the smaller `Compact Pi5` (97 × 70.5 mm). Each is three printed parts: a body, a snap-on middle frame and a sensor head. The compact case hangs from the harness hook with the USB-C socket facing down.
+- **Demo video** (`demo-video/`, Remotion): 3D assembly, dashboard and a real recording.
 
-Bench first: blocks 1–7 run on the bare board with the normal power supply; the case and power bank come in at block 8. Tick ☐ → ☑ as each check passes. If a check fails, use the fallback and move on. Details per block are in the ADR.
+## Wearable specifications
 
-| ☐ | When | Block | Done when | Fallback |
-|---|---|---|---|---|
-| ☐ | in parallel (printer) | 0. Case printed; assembled only before block 8 | Both cameras answer **before** the case is closed | Temporary camera plate |
-| ☐ | 08:00–09:00 | 1. Platform | Reboot → event camera streams with no manual step; kernel 6.12 pinned | Run `rp5_setup_v4l.sh` by hand |
-| ✅ | 09:00–10:15 | 2. Measurements (bench: wall power, no case) | Event rates noted; **EVT2.1 vs EVT3 size, zstd ratio, rate cap, biases chosen (ADR-002)** | Stay on EVT2.1 |
-| ◐ | 10:15–12:15 | 3. `evtget` (event recorder) | 10-min walking recording: 0 dropped buffers, CPU < 30%, file decodes (47.6 s bench recording: 0 dropped, decodes exactly; 10-min walk pending) | Python recorder |
-| | 12:15–12:45 | Lunch | | |
-| ☐ | 12:45–14:30 | 4. RGB recorder | 4 images/s at 640×360 with sensor timestamps | C++ `rgbget` with `libcamerasrc` |
-| ☐ | 14:30–15:30 | 5. Flash test (pairing) | RGB↔event offset < 10 ms, or a steady value to subtract | Store the offset, correct in the converter |
-| ☐ | 15:30–17:00 | 6. Converter: HDF5 + JSON | `events.h5` for training (`x, y, p, t` + `ms_to_idx`, see ADR-001) and one JSON per RGB image for sharing; JSON sample sent to Rawan and Jana | Convert on the Mac |
-| | 17:00–18:00 | Dinner / buffer | | |
-| ✅ | 18:00–19:00 | 7. Start/stop + boot | Power on → ready; Start/Stop from the phone; click times in `run.json` | `record.sh` over SSH |
-| ☐ | 19:00–20:00 | 8. Power bank + case, then wear it | Case closed on the power bank: 10 min streaming, `get_throttled` = `0x0`; then a 30-min walk with no drops | Shorter walk |
-| ☐ | 20:00–21:00 | 9. RGB ↔ event calibration | Cameras in their final head: blinking checkerboard recorded by both; intrinsics + extrinsics saved in `calibration/`; an RGB box lands on the right event pixels | Saturday after block 17 |
-| ☐ | 21:00–21:30 | 10. Hand-off | PRs open; results note to the professor | |
+| | |
+|---|---|
+| Computer | Raspberry Pi 5 with Active Cooler and AI HAT+ 2 (Hailo-10H) on 16 mm spacers; kernel 6.12 (the GenX320 driver needs ≤ 6.12) |
+| Event camera | Prophesee GenX320, 320 × 320 pixels; EVT3 by default (EVT2.1 and EVT2 selectable); on-chip rate cap, six biases, region of interest |
+| RGB camera | Raspberry Pi AI Camera (IMX500): 1–30 images/s saved, evenly spaced (default 4); 507 × 380, 1014 × 760 (default) or 2028 × 1520; JPG or PNG |
+| Sync | Event buffers and RGB frames carry the same kernel clock (CLOCK_MONOTONIC); one `sync.csv` per recording |
+| Data size | EVT3 ≈ 4.2 bytes/event in motion (≈ 3 with `zstd`). A 10-minute walk ≈ 0.6 GB for a still scene, ≈ 1.5 GB at 0.6 M events/s (measured 2026-12-11, ADR-002) |
+| Live view | Event 30 frames/s, RGB 28 frames/s over Wi-Fi (measured 2026-12-13) |
+| Power | USB-C power bank, 5 V. The Pi 5 asks for 5 V / 5 A; 3 A banks work but limit USB current |
+| Mounting | Compact case on the chest harness hook; sensor head holds the event and RGB cameras side by side, with an optional fan of 3 × MLX90640 thermal boards |
 
-### Saturday, Dec 12 (from 08:00): the dashboard
-
-Goal: the `wearable` dashboard runs on the Pi and records the event camera + RGB, started and stopped from the phone.
-
-| ☐ | When | Block | Done when | Fallback |
-|---|---|---|---|---|
-| ✅ | 08:00–09:00 | 11. Dashboard on the Pi | Done Friday with a separate Pi dashboard (`tools/dashboard`, no Jetson code): service on port 80, `http://ershadpi.local`, Wi-Fi pill, power voltage | — |
-| ☐ | 09:00–11:00 | 12. Event camera as a sensor | "Event camera" checkbox; Start/Stop runs `evtget` (new `evt_argv` in `session.py`, routes in `app.py`) | — (core of the day) |
-| ☐ | 11:00–12:00 | 13. RGB on the Pi | The RGB sensor runs `rgbget_pi.py` with the same options and file names | Keep Friday's RGB script outside the dashboard |
-| | 12:00–12:30 | Lunch | | |
-| ☐ | 12:30–14:00 | 14. Live view | Event preview + RGB live view on the page (checkboxes, off by default) | Event preview from `evt_live.py` on port 8000 |
-| ☐ | 14:00–15:30 | 15. After Stop | Click times in `run.json`; JSON converter runs; `sync.csv` pairs RGB ↔ event windows; recordings table shows the event rows with size/duration | Convert on the Mac |
-| ☐ | 15:30–16:30 | 16. Pi build | Thermal, IMU, ZED and Bluetooth hidden on the Pi (one setting); event camera + RGB on by default | Leave them unticked |
-| ☐ | 16:30–17:30 | 17. Full test from the phone | Power bank → boot → dashboard → Start → 10-min walk → Stop → files and JSON present → download | Friday's start/stop page |
-| ☐ | 17:30–18:30 | 18. Hand-off | PR on `wearable` (Pi support), README updated, note to the professor | |
+Not done yet: the 10-minute walking test on the power bank, the flash test for the RGB ↔ event offset, the JSON/HDF5 converter (`evt-json-<group>/` below is not written yet), and RGB ↔ event calibration. The Active Cooler fan reads 0 rpm even when driven (`dtparam=cooling_fan=on` is set): check its cable.
 
 ## `data/<group>/` (group = Start click time, e.g. `g20261211T091500Z`)
 
 ```
 run.json                   Start/Stop click times (wall ms + monotonic ns)
-evt-<group>/events.raw     raw events (EVT2.1), the original record
+evt-<group>/events.raw     raw events (EVT3 by default), the original record
 evt-<group>/frames.csv     per camera buffer: seq, mono_ns, wall_ms, offset, length, sensor_us
 rgb-<group>/rgb_capture_0_<idx>_<ms>.jpg
 evt-json-<group>/evt_capture_<idx>_<ms>.json   events per RGB image (made after the run)
