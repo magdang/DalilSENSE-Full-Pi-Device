@@ -75,12 +75,12 @@ if __name__ == "__main__":
     body, frame, head = cc.build_body(), cc.build_frame(), ch.build()
     test = cc.fit_test(body)
     head_b = ch.in_body(head)
-    v3.save_stl(bp.print_ready(body), OUT["body"], header=b"Compact Pi5 body print ready")
+    v3.save_stl(cc.body_print_ready(body), OUT["body"], header=b"Compact Pi5 body print ready")
     v3.save_stl(cc.frame_print_ready(frame), OUT["frame"], header=b"Compact Pi5 middle frame print ready")
     v3.save_stl(head, OUT["head"], header=b"Compact Pi5 sensor head print ready")
     v3.save_stl(bp.print_ready(test), OUT["test"], header=b"Compact Pi5 fit test print ready")
     print("wrote:", ", ".join(p.name for p in OUT.values()))
-    for name, s in (("body", bp.print_ready(body)), ("middle frame", cc.frame_print_ready(frame)),
+    for name, s in (("body", cc.body_print_ready(body)), ("middle frame", cc.frame_print_ready(frame)),
                     ("sensor head", head), ("fit test", bp.print_ready(test))):
         w, d, h = size(s)
         print(f"  {name:13s} {w:6.1f} x {d:5.1f} x {h:5.1f} mm on the bed, {s.volume() / 1000:6.1f} cm3")
@@ -90,6 +90,7 @@ if __name__ == "__main__":
     cc.check_frame(body, frame)
     bp.check_insertion(body)
     cc.check_prongs(body, frame + head_b)
+    cc.check_print(body)
     board = pm.union(pm.build_board())
     print("--- sensor head ---")
     print(f"head vs body {(head_b ^ body).volume():.2f}, vs frame {(head_b ^ frame).volume():.2f}, "

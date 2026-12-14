@@ -125,6 +125,15 @@ HOOK_SLOT_R = 9.0             # thumbscrew axis -> bottom of the slots between t
 HOOK_WRAP = 75.0              # the slot bottoms follow a circle round the axis this far each side of the arm, deg
 HOOK_HALF_H = 9.0             # half thickness of the hook's arm behind the prongs
 HOOK_ARM = 28.0               # thumbscrew axis -> chest plate
+# print anchor of the chest-pointing prongs: printed with the body, CUT OFF afterwards (print_anchor())
+PRINT_PAD_T = 0.4             # sheet on the bed that joins the two prong feet to the floor: two 0.2 mm layers
+PRINT_PAD_W = 30.0            # its width
+PRINT_PAD_OUT = 9.0           # how far it reaches past the prongs' outer edge
+PRINT_FIN_T = 1.2             # upright wall across both prongs: holds them against a sideways push of the nozzle
+PRINT_FIN_W = 24.0
+PRINT_FIN_GAP = 0.8           # air between that wall and the prongs' edges; only the two necks cross it
+PRINT_NECK_W = 1.2            # neck from the wall into the middle of each prong's edge: the place to cut
+PRINT_FIN_BELOW_SHELF = 1.5   # wall and necks stop this far under the shelf
 
 # vents
 VENT_W = bp.VENT_W
@@ -293,6 +302,77 @@ def prongs():
     if chest_mount():
         return prongs_to_chest()
     return _on_back_wall(bp.prongs()) if PRONG_WALL == "back" else bp.turn(bp.prongs())
+
+
+def print_anchor():
+    """Print-only help for the chest-pointing prongs, in body coordinates. Cut it off after printing.
+
+    Why: as printed the two prongs stand alone on feet of 23 mm2 each until the shelf joins them 17.5 mm up,
+    and beside the thumbscrew hole each one is two columns of 5 x 2.9 mm. In the first print of this mount
+    (2026-12-13) the nozzle knocked both off the bed at about 10 mm. Nothing permanent can brace them down
+    there: the hook's prongs, its web and the thumbscrew knob use that space. So the brace is temporary:
+      pad    a 0.4 mm sheet on the bed from the floor's edge out past the prongs; feet, wall and floor become
+             one first layer
+      fin    an upright wall across both prongs, PRINT_FIN_GAP beyond their outer edges
+      necks  one thin web per prong from the fin into the middle of the prong's edge, from the bed up
+    After printing: cut the two necks at the prongs (under 1 mm may stay: the hook's slots pass 1.5 mm from
+    there), then cut the pad off along the wall and round the two feet."""
+    if not chest_mount():
+        return m3.Manifold()
+    yc, zc = prong_axis()
+    r, t, gap = bp.PRONG_R, bp.PRONG_T, bp.PRONG_GAP
+    y_bed, z_far = FLOOR_OUT_Y, zc - r
+    y_top = yc - MOUNT_ROOT + PRINT_FIN_BELOW_SHELF
+    z_fin = z_far - PRINT_FIN_GAP
+    half, z_out, z_in, cut = PRINT_PAD_W / 2, z_far - PRINT_PAD_OUT, ZO0 + 4.0, 6.0
+    outline = [(MOUNT_X - half, z_in), (MOUNT_X - half, z_out + cut), (MOUNT_X - half + cut, z_out),
+               (MOUNT_X + half - cut, z_out), (MOUNT_X + half, z_out + cut), (MOUNT_X + half, z_in)]
+    if 0.5 * sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(outline, outline[1:] + outline[:1])) < 0:
+        outline = outline[::-1]
+    out = m3.Manifold.extrude(m3.CrossSection([outline]), PRINT_PAD_T).transform(      # (X, Z) sheet, up from the bed
+        [[1, 0, 0, 0], [0, 0, -1, y_bed], [0, 1, 0, 0]])
+    out += box(MOUNT_X - PRINT_FIN_W / 2, MOUNT_X + PRINT_FIN_W / 2, y_top, y_bed, z_fin - PRINT_FIN_T, z_fin)
+    for x0 in (MOUNT_X - gap / 2 - t, MOUNT_X + gap / 2):
+        xc = x0 + t / 2
+        out += box(xc - PRINT_NECK_W / 2, xc + PRINT_NECK_W / 2, y_top, y_bed, z_fin - 0.1, zc - 3.0)
+    return out
+
+
+def body_print_ready(body):
+    """The body as it goes to the printer: floor on the bed, with the print anchor of the prongs."""
+    return bp.print_ready(body + print_anchor())
+
+
+def loose_until(ready, step=0.4):
+    """Print height up to which something stands on the bed by itself (not yet joined to the rest); 0 if never.
+
+    At each height everything printed so far (the solid below that height) should be one piece."""
+    top, loose = np.asarray(ready.bounding_box())[5], 0.0
+    for z in np.arange(step / 2, top, step):
+        if len((ready ^ box(-500, 500, -500, 500, -1, z)).decompose()) > 1:
+            loose = z
+    return loose
+
+
+def check_print(body):
+    """What stands on the bed, and how the prongs are held while they print."""
+    ready, bare = body_print_ready(body), bp.print_ready(body)
+    first = sorted((p.area() for p in ready.slice(0.1).decompose()), reverse=True)
+    print("--- printing the body ---")
+    print(f"first layer: {len(first)} piece(s) on the bed, {sum(first):.0f} mm2"
+          + ("" if len(first) == 1 else f"; the small ones: {', '.join(f'{a:.0f}' for a in first[1:])} mm2"))
+    lone = loose_until(ready)
+    print("everything printed so far is one piece at every height: "
+          + ("yes (must be yes)" if lone == 0 else f"NO, something stands alone up to {lone:.1f} mm"))
+    if not chest_mount():
+        return
+    yc, zc = prong_axis()
+    feet = sorted(p.area() for p in bare.slice(0.1).decompose())[:2]
+    anchor = print_anchor() - body
+    print(f"without the anchor: the two prongs stand alone on {feet[0]:.0f} and {feet[1]:.0f} mm2 up to {loose_until(bare):.1f} mm")
+    turn = m3.Manifold.cylinder(60, bp.PRONG_R, bp.PRONG_R, 60).rotate([0, 90, 0]).translate([MOUNT_X - 30, yc, zc])
+    print(f"anchor to cut off after printing: {anchor.volume() / 1000:.2f} cm3, of it {(anchor ^ turn).volume():.0f} mm3 where "
+          f"the hook's prongs turn (radius {bp.PRONG_R:.1f} round the thumbscrew); the body without it is unchanged")
 
 
 def hook(tilt_deg, arm=None):

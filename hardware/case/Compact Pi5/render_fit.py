@@ -31,7 +31,7 @@ SCREW_LEN, SCREW_SHANK, HEAD_D, HEAD_H = 12.0, 2.5, 4.5, 1.7      # M2.5 x 12, p
 
 def stl_in_body_coordinates():
     """The print-ready file turned back into the case's coordinates (the inverse of bp.print_ready)."""
-    built = cc.build_body()
+    built = cc.build_body() + cc.print_anchor()         # as printed: with the prongs' print anchor
     lo = np.asarray(built.transform([[1, 0, 0, 0], [0, 0, 1, 0], [0, -1, 0, cc.FLOOR_OUT_Y]]).bounding_box())[:3]
     solid, tris = load_stl(STL)
     body = solid.transform([[1, 0, 0, lo[0]], [0, 0, -1, cc.FLOOR_OUT_Y - lo[2]], [0, 1, 0, lo[1]]])
@@ -116,6 +116,7 @@ if __name__ == "__main__":
                  ("button, microSD", (cc.XO1, yt, bp.by_z(24.0)), (-10, -70)),
                  ("GPIO header", (bp.bx_x(32.0), yt, bp.by_z(52.6)), (-60, -70)),
                  ("harness mount", (mx, yc - cc.MOUNT_ROOT - 3, zc), (90, -20)),
+                 ("print anchor: cut off", (mx - 11, cc.FLOOR_OUT_Y, zc - 12), (-150, 10)),
                  ("post + screw (4)", (hx, yt, hz), (-60, 70))])
     shot("f2_pi_look_in.png", B + P, 58, 52, "Looking in from the USB-C / microSD corner",
          labels=[("USB-C", (mid("usb_c")[0], yt - 2, cc.ZO1), (40, 70)),

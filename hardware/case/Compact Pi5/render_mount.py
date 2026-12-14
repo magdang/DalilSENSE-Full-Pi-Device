@@ -6,7 +6,7 @@ the chest plate.
   h1_mount_as_worn.png      the device hanging from the hook, seen from the front
   h2_mount_from_behind.png  the same from the chest side: hook, prongs, shelf
   h3_mount_tilt_range.png   cut through the middle of the mount, seen from the side: tilted up, square, tilted down
-  h4_mount_as_printed.png   the body on the print bed: the prongs stand on their flat ends, no supports
+  h4_mount_as_printed.png   the body on the print bed: with the print anchor of the prongs, and after cutting it off
 
 The hook and the chest plate are stand-ins with assumed sizes (compact_case.HOOK_*).
 
@@ -21,6 +21,7 @@ import minimal_head as mh
 from render_compact import render, OUT, BODY_RGB, FRAME_RGB, WORN
 
 bp, pm, box = cc.bp, cc.pm, cc.box
+ANCHOR_RGB = (0.95, 0.55, 0.10)        # the print anchor: cut off after printing
 HEAD_RGB = (0.85, 0.45, 0.10)
 HOOK_RGB = (0.95, 0.76, 0.12)
 PLATE_RGB = (0.80, 0.80, 0.83)
@@ -107,9 +108,30 @@ if __name__ == "__main__":
 
     body = cc.build_body()
     near = body ^ box(mx - 34, mx + 34, -300, 300, -300, cc.ZO0 + 14)             # the mount and the wall around it
-    render([(near, BODY_RGB)], -62, 22, OUT / "h4_mount_as_printed.png",
-           "The mount as it prints (floor on the bed, piece of the body): prongs on their flat ends, shelf on top, no supports",
-           labels=[("flat end on the bed", (mx + 4.6, cc.FLOOR_OUT_Y, zc + 2), (90, 60)),
-                   ("thumbscrew hole", (mx + 4.6, yc, zc), (120, -10)),
-                   ("shelf", (mx + 6, yc - cc.MOUNT_ROOT - 3, zc - 4), (110, -60)),
-                   ("45-degree gusset grows out of the wall", (mx + 6, yc - cc.MOUNT_ROOT + 7, cc.ZO0 - 5.5), (40, 130))])
+    anchor = cc.print_anchor() - body
+    z_far, y_bed = zc - bp.PRONG_R, cc.FLOOR_OUT_Y
+    z_fin = z_far - cc.PRINT_FIN_GAP - cc.PRINT_FIN_T
+    x_neck = mx + bp.PRONG_GAP / 2 + bp.PRONG_T / 2
+    panels = []
+    for name, objs, az, el, title, labels in (
+        ("a", [(near, BODY_RGB), (anchor, ANCHOR_RGB)], -62, 52,
+         "As it prints (floor on the bed): the orange print anchor holds the two prongs",
+         [("pad, 0.4 mm on the bed", (mx + 12, y_bed, z_far - 4), (60, 60)),
+          ("fin", (mx + 9, y_bed - 9, z_fin), (120, 40)),
+          ("neck (2): cut here", (x_neck, y_bed - 15.9, z_far - 0.4), (150, 0)),
+          ("prong (2)", (mx + bp.PRONG_GAP / 2 + bp.PRONG_T, y_bed - 14, zc + 3), (150, -40)),
+          ("shelf", (mx + 4, yc - cc.MOUNT_ROOT - cc.MOUNT_SHELF_T, zc + 8), (140, -120))]),
+        ("b", [(near, BODY_RGB)], -62, 34, "After cutting the anchor off: the mount as it is used",
+         [("flat end", (mx + 4.6, y_bed, zc + 2), (90, 60)),
+          ("thumbscrew hole", (mx + 4.6, yc, zc), (120, -10))])):
+        path = OUT / f"h4_{name}.png"
+        render(objs, az, el, path, title, labels=labels, width=1000, margin=130)
+        panels.append(Image.open(path).convert("RGB"))
+        path.unlink()
+    sheet = Image.new("RGB", (sum(p.width for p in panels), max(p.height for p in panels)), "white")
+    x = 0
+    for p in panels:
+        sheet.paste(p, (x, 0))
+        x += p.width
+    sheet.save(OUT / "h4_mount_as_printed.png")
+    print("wrote h4_mount_as_printed.png", sheet.size)
