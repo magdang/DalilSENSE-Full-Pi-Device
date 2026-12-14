@@ -20,6 +20,9 @@ What it does
     input voltage when readable), temperature, disk space, Wi-Fi.
   * After Stop: sync-<group>/sync.csv pairs every RGB image with the event data of that moment,
     in the Jetson dashboard's format (see pisync.py).
+  * A recording can be given a name on the page ("Name" / "Rename" in the list). The name is kept in
+    <group>/run.json ("name"), shown in the list and put into the download's file name
+    (<group>_<name>.tar). Folder names never change, so the data keeps the Jetson's layout.
   * Recordings list with one-click download (one .tar per recording). Folder names follow the
     Jetson: ~/data/<group>/evt-<group>/, rgb-<group>/, sync-<group>/sync.csv, run.json.
   * Camera settings on the page ("Show settings" in the Record box), no code to change: for the event
@@ -155,6 +158,7 @@ def _spec():
         "rgb_format": pick("file format", _first(RGB_FORMAT, ("jpg", "png"), "jpg"), ("jpg", "png"), None),
         "rgb_quality": num("JPEG quality", 90, 50, 100, None, "int"),
         "rgb_rotate": pick("rotation", _first(RGB_ROTATE, ("0", "180"), "0"), ("0", "180"), "rgb"),
+        "rgb_view_fps": num("RGB live view pictures per second", 30, 5, 30, "rgb", "int"),   # view only, not the files
         # RGB camera: exposure
         "rgb_exposure": pick("exposure", "auto", ("auto", "manual"), "rgb"),
         "rgb_exposure_mode": pick("automatic exposure", "short", ("short", "normal"), "rgb"),
@@ -332,12 +336,41 @@ def write_sync(gdir):
         info = pisync.write_sync(gdir, SYNC_MAX_GAP_MS)
     except Exception as e:                               # never let a sync problem touch the recording
         info = {"written": False, "note": "sync failed: %s" % e}
-    try:
-        run = json.loads((gdir / "run.json").read_text())
-        run["sync"] = info
-        (gdir / "run.json").write_text(json.dumps(run, indent=2))
-    except (OSError, ValueError):
-        pass
+    with RUN_JSON:
+        try:
+            run = json.loads((gdir / "run.json").read_text())
+            run["sync"] = info
+            (gdir / "run.json").write_text(json.dumps(run, indent=2))
+        except (OSError, ValueError):
+            pass
+
+
+RUN_JSON = threading.Lock()      # one writer of a finished recording's run.json at a time (sync result, name)
+NAME_OK = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,39}")
+
+
+def rename_recording(group, name):
+    """Give a finished recording a name (or take it away with an empty one). The name lives in the
+    recording's run.json; no folder is renamed. Returns the name kept; ValueError has a sentence for the user."""
+    gdir = DATA / group
+    if not re.fullmatch(r"g[0-9T]+Z?", group) or not gdir.is_dir():
+        raise ValueError("no such recording")
+    if REC.mode == "recording" and REC.group == group:
+        raise ValueError("this recording is still running: name it after Stop")
+    name = " ".join(name.split())
+    if name and not NAME_OK.fullmatch(name):
+        raise ValueError("a name has 1 to 40 letters, digits, spaces, dots, dashes or underscores, and starts with a letter or digit")
+    with RUN_JSON:
+        run = read_json(gdir / "run.json")
+        run.setdefault("group", group)
+        if name:
+            run["name"] = name
+        else:
+            run.pop("name", None)
+        tmp = gdir / "run.json.tmp"
+        tmp.write_text(json.dumps(run, indent=2))
+        os.replace(tmp, gdir / "run.json")
+    return name
 
 
 def find_evt_device():
@@ -538,7 +571,7 @@ class RgbRecorder:
         if c["rgb_detect"] != "off":
             cmd += ["--detect", c["rgb_detect"] if c["rgb_detect"] == "fake" else str(DETECT_DIR / c["rgb_detect"]),
                     "--detect-min=%g" % c["rgb_detect_min"], "--detect-max=%d" % c["rgb_detect_max"]]
-        cmd += ["--preview", RGB_PREVIEW, "--status", RGB_STATUS] + shlex.split(RGB_ARGS) + args
+        cmd += ["--preview", RGB_PREVIEW, "--preview-fps", str(c["rgb_view_fps"]), "--status", RGB_STATUS] + shlex.split(RGB_ARGS) + args
         log = open(log_path, "ab") if log_path else subprocess.DEVNULL
         return subprocess.Popen(cmd, stdout=log, stderr=log if log_path else subprocess.DEVNULL)
 
@@ -860,7 +893,7 @@ def recordings():
         run = read_json(g / "run.json")
         active = REC.mode == "recording" and REC.group == g.name
         start, stop = run.get("start_click_wall_ms"), run.get("stop_click_wall_ms")
-        base = {"group": g.name, "started_ms": start, "finished_ms": stop}
+        base = {"group": g.name, "label": run.get("name") or "", "started_ms": start, "finished_ms": stop}
         clicks_s = (stop - start) / 1000 if start and stop else None
         for sensor in ("evt", "rgb"):
             d = pisync.sensor_dir(g, sensor)
@@ -988,6 +1021,7 @@ tbody td{border-top:1px solid var(--line)}
 tbody tr.run td{border-top-color:rgba(77,77,77,.28)}   /* a run = its evt, rgb and sync rows */
 tbody tr:hover td{background:var(--fill)}
 #sessions .num{text-align:right}
+#sessions .rec-name{font-family:"Avenir Next",Avenir,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;font-size:1.1em;font-weight:600}
 .table-wrap{overflow-x:auto;border-radius:8px}#sessions td{white-space:nowrap}
 .tag{display:inline-flex;align-items:center;height:1.75em;padding:0 .55em;border-radius:4px;font-size:.86em;font-weight:600;line-height:1;
  text-box:trim-both cap alphabetic;color:#4d4d4d;background:linear-gradient(rgba(77,77,77,.07),rgba(77,77,77,.07)) #fff}
@@ -1033,6 +1067,7 @@ tbody tr:hover td{background:var(--fill)}
 <form id="f-rgb" class="fields" onsubmit="return false"></form>
 <p class="set-row"><button type="button" id="reset-rgb" class="reset">RGB camera back to defaults</button> <span id="msg-rgb" class="muted" role="status"></span></p>
 <p class="hint" id="detect-hint">Object detection runs on the camera's own chip and finds everyday things (person, car, chair, bottle and so on). The Pi only reads the short list of objects, so it adds almost no work or heat to the Pi. The boxes are drawn here in the page; saved images stay clean, and the objects of each saved image go to <code>detections.csv</code>. The camera loads the model each time its view starts, which takes longer than a normal start.</p>
+<p class="hint">"Live view pictures per second" (here and under the event camera) only changes what this page shows, not what is saved: a lower number sends less data over Wi-Fi, which helps where the signal is weak.</p>
 <p class="hint">The camera itself always runs at about 30 frames per second; "images saved per second" sets how many of them are saved (1 to 30). Manual exposure fixes the exposure time and the gain: a short time gives less blur while walking, more gain gives a brighter and noisier picture. The exposure time cannot be longer than one camera frame.</p>
 </div>
 <h3>Event camera</h3>
@@ -1156,6 +1191,7 @@ const FIELDS=[
  {g:'rgb',k:'rgb_format',l:'File format',t:'sel',o:[['jpg','JPG'],['png','PNG (no loss, about 6 times larger)']]},
  {g:'rgb',k:'rgb_quality',l:'JPG quality (50 to 100)',t:'num',step:1,show:s=>s.rgb_format==='jpg'},
  {g:'rgb',k:'rgb_rotate',l:'Rotation',t:'sel',o:[['0','0° (as mounted)'],['180','180° (upside down)']]},
+ {g:'rgb',k:'rgb_view_fps',l:'Live view pictures per second',t:'num',step:1},
  {g:'rgb',h:'Exposure'},
  {g:'rgb',k:'rgb_exposure',l:'Exposure',t:'sel',o:[['auto','Automatic'],['manual','Manual (fixed time and gain)']]},
  {g:'rgb',k:'rgb_exposure_mode',l:'Automatic prefers',t:'sel',o:[['short','Short times (less blur)'],['normal',"The camera's normal choice"]],show:AUTO},
@@ -1248,8 +1284,12 @@ function stateTag(t){t=String(t??'');   // done: green; recording: solid red; st
 async function loadRecs(){let r;try{r=await (await fetch('/api/recordings')).json();}catch(x){return;}
  $('sessions-empty').hidden=r.length>0;$('dl-latest').hidden=!r.some(x=>x.state!=='recording');
  $('sessions').querySelector('tbody').innerHTML=r.map((x,i)=>{const first=!i||r[i-1].group!==x.group;   // rows of one run share a group
-  return '<tr'+(first?' class="run"':'')+'><td>'+esc(x.name)+'</td><td>'+fmtT(x.started_ms)+'</td><td>'+(fmtT(x.finished_ms).slice(0,10)===fmtT(x.started_ms).slice(0,10)?fmtT(x.finished_ms).slice(11):fmtT(x.finished_ms))+'</td><td class="num">'+fmtS(x.duration_s)+'</td><td class="num">'+(x.files??'')+'</td><td class="num">'+(x.size_mb??'')+' MB</td><td>'+stateTag(x.state)+'</td><td>'+
-  (x.state==='recording'||!first?'':'<a href="/download/'+encodeURIComponent(x.group)+'.tar">Download</a> · <a href="/api/run/'+encodeURIComponent(x.group)+'" target="_blank" rel="noopener" title="The settings this recording was made with (its run.json files)">Settings</a>')+'</td></tr>';}).join('');}
+  return '<tr'+(first?' class="run"':'')+'><td>'+(first&&x.label?'<strong class="rec-name">'+esc(x.label)+'</strong><br>':'')+esc(x.name)+'</td><td>'+fmtT(x.started_ms)+'</td><td>'+(fmtT(x.finished_ms).slice(0,10)===fmtT(x.started_ms).slice(0,10)?fmtT(x.finished_ms).slice(11):fmtT(x.finished_ms))+'</td><td class="num">'+fmtS(x.duration_s)+'</td><td class="num">'+(x.files??'')+'</td><td class="num">'+(x.size_mb??'')+' MB</td><td>'+stateTag(x.state)+'</td><td>'+
+  (x.state==='recording'||!first?'':'<a href="/download/'+encodeURIComponent(x.group)+'.tar">Download</a> · <a href="/api/run/'+encodeURIComponent(x.group)+'" target="_blank" rel="noopener" title="The settings this recording was made with (its run.json files)">Settings</a> · <a href="#" class="rename" data-group="'+esc(x.group)+'" data-label="'+esc(x.label)+'" title="Give this recording a name; its folders keep their names">'+(x.label?'Rename':'Name')+'</a>')+'</td></tr>';}).join('');}
+$('sessions').addEventListener('click',async e=>{const a=e.target.closest('a.rename');if(!a)return;e.preventDefault();
+ const name=prompt('Name for this recording (letters, digits, spaces, . - _, up to 40). Leave empty to remove the name.',a.dataset.label);if(name===null)return;
+ const r=await post('/api/rename?'+new URLSearchParams({group:a.dataset.group,name}));
+ if(!r.ok){let m='no connection';try{m=(await r.json()).error||m;}catch(x){}alert('Not renamed: '+m);}loadRecs();});
 setInterval(poll,1000);setInterval(loadRecs,10000);poll();loadRecs();
 </script></body></html>"""
 
@@ -1326,6 +1366,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path == "/api/stop":
             return self._send(200, {"group": REC.stop_recording()})
         url = urllib.parse.urlsplit(self.path)
+        if url.path == "/api/rename":
+            q = {k: v[0] for k, v in urllib.parse.parse_qs(url.query, keep_blank_values=True).items()}
+            try:
+                return self._send(200, {"name": rename_recording(q.get("group", ""), q.get("name", ""))})
+            except (ValueError, OSError) as e:
+                return self._send(400, {"error": str(e)})
         if url.path == "/api/settings":
             if REC.mode == "recording":
                 return self._send(409, {"error": "stop the recording first"})
@@ -1388,7 +1434,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._send(409 if gdir.is_dir() else 404, {"error": "recording in progress" if gdir.is_dir() else "no such recording"})
         self.send_response(200)
         self.send_header("Content-Type", "application/x-tar")
-        self.send_header("Content-Disposition", 'attachment; filename="%s.tar"' % html.escape(group))
+        label = str(read_json(gdir / "run.json").get("name") or "")
+        fname = group + ("_" + label.replace(" ", "_") if NAME_OK.fullmatch(label) else "")
+        self.send_header("Content-Disposition", 'attachment; filename="%s.tar"' % fname)
         self.send_header("Connection", "close")
         self.end_headers()
         try:
