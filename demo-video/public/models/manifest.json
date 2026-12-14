@@ -1,0 +1,147 @@
+{
+  "parts": [
+    {
+      "file": "aicam_0.stl",
+      "group": "aicam",
+      "color": "#267f3f",
+      "triangles": 164
+    },
+    {
+      "file": "aicam_1.stl",
+      "group": "aicam",
+      "color": "#f29926",
+      "triangles": 12
+    },
+    {
+      "file": "body_2.stl",
+      "group": "body",
+      "color": "#131315",
+      "triangles": 3908
+    },
+    {
+      "file": "evcam_3.stl",
+      "group": "evcam",
+      "color": "#0c0c0e",
+      "triangles": 520
+    },
+    {
+      "file": "evcam_4.stl",
+      "group": "evcam",
+      "color": "#f29926",
+      "triangles": 20
+    },
+    {
+      "file": "frame_5.stl",
+      "group": "frame",
+      "color": "#131315",
+      "triangles": 2560
+    },
+    {
+      "file": "hat_6.stl",
+      "group": "hat",
+      "color": "#144c2d",
+      "triangles": 44
+    },
+    {
+      "file": "hat_7.stl",
+      "group": "hat",
+      "color": "#212123",
+      "triangles": 208
+    },
+    {
+      "file": "hat_8.stl",
+      "group": "hat",
+      "color": "#38383d",
+      "triangles": 28
+    },
+    {
+      "file": "hat_9.stl",
+      "group": "hat",
+      "color": "#c6c6cc",
+      "triangles": 368
+    },
+    {
+      "file": "hat_10.stl",
+      "group": "hat",
+      "color": "#cc9e38",
+      "triangles": 92
+    },
+    {
+      "file": "hat_11.stl",
+      "group": "hat",
+      "color": "#f29926",
+      "triangles": 12
+    },
+    {
+      "file": "head_12.stl",
+      "group": "head",
+      "color": "#131315",
+      "triangles": 2470
+    },
+    {
+      "file": "pi_13.stl",
+      "group": "pi",
+      "color": "#195b33",
+      "triangles": 412
+    },
+    {
+      "file": "pi_14.stl",
+      "group": "pi",
+      "color": "#212123",
+      "triangles": 60
+    },
+    {
+      "file": "pi_15.stl",
+      "group": "pi",
+      "color": "#336bd8",
+      "triangles": 12
+    },
+    {
+      "file": "pi_16.stl",
+      "group": "pi",
+      "color": "#38383d",
+      "triangles": 96
+    },
+    {
+      "file": "pi_17.stl",
+      "group": "pi",
+      "color": "#c6c6cc",
+      "triangles": 84
+    },
+    {
+      "file": "pi_18.stl",
+      "group": "pi",
+      "color": "#cc9e38",
+      "triangles": 24
+    },
+    {
+      "file": "pi_19.stl",
+      "group": "pi",
+      "color": "#d8b719",
+      "triangles": 12
+    },
+    {
+      "file": "pi_20.stl",
+      "group": "pi",
+      "color": "#eaeae5",
+      "triangles": 48
+    }
+  ],
+  "lens": {
+    "GenX320": [
+      -0.7500000000000036,
+      1.1600000000000037,
+      62.4
+    ],
+    "AI Camera": [
+      37.25,
+      22.51,
+      62.4
+    ]
+  },
+  "outline_mm": [
+    96.5,
+    70.14000000000001
+  ],
+  "note": "case-body coordinates in mm; -Y is up (toward the head)"
+}
