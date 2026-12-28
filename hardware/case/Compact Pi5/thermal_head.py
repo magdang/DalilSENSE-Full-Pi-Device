@@ -1,4 +1,7 @@
 """
+NOT USED: the head of the device is inside_head.py, which has room for the mux and the IMU since 2026-12-28. This file stays
+because inside_head.py uses its helpers. The THERMAL STL files are older than this script: do not print them.
+
 THERMAL sensor head for the compact Pi 5 case: event camera + RGB camera + 3 x MLX90640, mux inside.
 Layout of 2026-12-26: the thermal dome is ON TOP, the two cameras below it.
 
