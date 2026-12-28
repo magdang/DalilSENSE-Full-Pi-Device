@@ -102,7 +102,7 @@ export const Labels: React.FC = () => {
       </div>
       <div style={{ position: "absolute", top: TOP + IMG_H + 32, left: 0, right: 0, textAlign: "center" }}>
         <Reveal at={10}>
-          <Sub size={44}>Object detection on the AI Camera&apos;s own chip.</Sub>
+          <Sub size={44}>Object detection with the AI HAT+ 2.</Sub>
         </Reveal>
         <Reveal at={18} style={{ marginTop: 14 }}>
           <span style={{ fontFamily, fontSize: 26, color: C.dim }}>

@@ -6,6 +6,7 @@ import { AbsoluteFill, staticFile } from "remotion";
 import { Assembly, ASSEMBLY_FRAMES } from "./scenes/Assembly";
 import { Desktop, DESKTOP_FRAMES } from "./scenes/Desktop";
 import { Intro, INTRO_FRAMES } from "./scenes/Intro";
+import { Labels, LABELS_FRAMES } from "./scenes/Labels";
 import { Numbers, NUMBERS_FRAMES } from "./scenes/Numbers";
 import { Outro, OUTRO_FRAMES } from "./scenes/Outro";
 import { Pairing, PAIRING_FRAMES } from "./scenes/Pairing";
@@ -17,6 +18,7 @@ const SCENES = [
   INTRO_FRAMES,
   PAIRING_FRAMES,
   NUMBERS_FRAMES,
+  LABELS_FRAMES,
   ASSEMBLY_FRAMES,
   REAL_DEVICE_FRAMES,
   PHONE_FRAMES,
@@ -26,7 +28,7 @@ const SCENES = [
 export const DEMO_FRAMES =
   SCENES.reduce((a, b) => a + b, 0) - FADE * (SCENES.length - 1);
 
-// 1 a real recording and its numbers · 2 the device (3D assembly + the real one) · 3 the software
+// 1 a real recording, its numbers and the AI Camera's labels · 2 the device (3D assembly + the real one) · 3 the software
 export const DemoVideo: React.FC = () => (
   <AbsoluteFill>
     {/* original track, scripts/make_music.py; its cuts follow the scene lengths above */}
@@ -48,6 +50,13 @@ export const DemoVideo: React.FC = () => (
       />
       <TransitionSeries.Sequence name="Numbers" durationInFrames={NUMBERS_FRAMES}>
         <Numbers />
+      </TransitionSeries.Sequence>
+      <TransitionSeries.Transition
+        presentation={fade()}
+        timing={linearTiming({ durationInFrames: FADE })}
+      />
+      <TransitionSeries.Sequence name="Labels" durationInFrames={LABELS_FRAMES}>
+        <Labels />
       </TransitionSeries.Sequence>
       <TransitionSeries.Transition
         presentation={fade()}

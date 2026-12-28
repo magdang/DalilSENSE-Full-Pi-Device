@@ -5,16 +5,16 @@ import { C, fontFamily } from "../theme";
 
 export const DESKTOP_FRAMES = 255;
 
-// dashboard_settings.png: the Pi's page with "Show settings" unfolded, 1600 x 2841 CSS px (2x)
+// dashboard_settings.png: the Pi's page with "Show settings" unfolded, 1600 x 2806 CSS px (2x)
 const WIN_W = 1440;
 const WIN_H = 640;
 const PAGE_W = 1600;
 // each stop: when the move there ends (frame), the region shown [x, y, width] in CSS px, and its caption
 const STOPS = [
   { at: 0, focus: [0, 0, 1600], title: "The dashboard.", sub: "Served by the Pi itself." },
-  { at: 62, focus: [150, 330, 1300], title: "Every setting, on the page.", sub: "Both cameras. No code to change." },
-  { at: 128, focus: [240, 1800, 1120], title: "Both cameras, live.", sub: "Watch before you record." },
-  { at: 194, focus: [240, 2372, 1120], title: "Every run, kept.", sub: "Name it. Download it." },
+  { at: 62, focus: [150, 310, 1300], title: "Every setting, on the page.", sub: "Both cameras. No code to change." },
+  { at: 128, focus: [240, 1768, 1120], title: "Both cameras, live.", sub: "Watch before you record." },
+  { at: 194, focus: [240, 2338, 1120], title: "Every run, kept.", sub: "Name it. Download it." },
 ];
 const MOVE = 30; // frames a move takes
 const clamp = { extrapolateLeft: "clamp", extrapolateRight: "clamp" } as const;

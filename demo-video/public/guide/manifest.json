@@ -1,0 +1,288 @@
+{
+ "parts": [
+  {
+   "file": "pi_0.stl",
+   "id": "pi",
+   "color": "#195b33"
+  },
+  {
+   "file": "pi_1.stl",
+   "id": "pi",
+   "color": "#c6c6cc"
+  },
+  {
+   "file": "pi_2.stl",
+   "id": "pi",
+   "color": "#eaeae5"
+  },
+  {
+   "file": "pi_3.stl",
+   "id": "pi",
+   "color": "#cc9e38"
+  },
+  {
+   "file": "pi_4.stl",
+   "id": "pi",
+   "color": "#212123"
+  },
+  {
+   "file": "pi_5.stl",
+   "id": "pi",
+   "color": "#336bd8"
+  },
+  {
+   "file": "pi_6.stl",
+   "id": "pi",
+   "color": "#38383d"
+  },
+  {
+   "file": "pi_7.stl",
+   "id": "pi",
+   "color": "#144c2d"
+  },
+  {
+   "file": "pi_8.stl",
+   "id": "pi",
+   "color": "#f29926"
+  },
+  {
+   "file": "body_9.stl",
+   "id": "body",
+   "color": "#282a2d"
+  },
+  {
+   "file": "frame_10.stl",
+   "id": "frame",
+   "color": "#66707f"
+  },
+  {
+   "file": "head_11.stl",
+   "id": "head",
+   "color": "#a8afbc"
+  },
+  {
+   "file": "cover_12.stl",
+   "id": "cover",
+   "color": "#8e96a3"
+  },
+  {
+   "file": "event_13.stl",
+   "id": "event",
+   "color": "#161619"
+  },
+  {
+   "file": "event_14.stl",
+   "id": "event",
+   "color": "#f29926"
+  },
+  {
+   "file": "rgb_15.stl",
+   "id": "rgb",
+   "color": "#267f3f"
+  },
+  {
+   "file": "rgb_16.stl",
+   "id": "rgb",
+   "color": "#f29926"
+  },
+  {
+   "file": "rgbScrews_17.stl",
+   "id": "rgbScrews",
+   "color": "#9ea0aa"
+  },
+  {
+   "file": "rgbNuts_18.stl",
+   "id": "rgbNuts",
+   "color": "#9ea0aa"
+  },
+  {
+   "file": "mux_19.stl",
+   "id": "mux",
+   "color": "#d81921"
+  },
+  {
+   "file": "mux_20.stl",
+   "id": "mux",
+   "color": "#1e1e21"
+  },
+  {
+   "file": "muxPlugs_21.stl",
+   "id": "muxPlugs",
+   "color": "#4c4c51"
+  },
+  {
+   "file": "thermal1_22.stl",
+   "id": "thermal1",
+   "color": "#195b66"
+  },
+  {
+   "file": "thermal1_23.stl",
+   "id": "thermal1",
+   "color": "#33bfcc"
+  },
+  {
+   "file": "cables1_24.stl",
+   "id": "cables1",
+   "color": "#1e1e21"
+  },
+  {
+   "file": "thermalScrews1_25.stl",
+   "id": "thermalScrews1",
+   "color": "#9ea0aa"
+  },
+  {
+   "file": "cables1_26.stl",
+   "id": "cables1",
+   "color": "#eacc26"
+  },
+  {
+   "file": "thermal2_27.stl",
+   "id": "thermal2",
+   "color": "#195b66"
+  },
+  {
+   "file": "thermal2_28.stl",
+   "id": "thermal2",
+   "color": "#33bfcc"
+  },
+  {
+   "file": "cables2_29.stl",
+   "id": "cables2",
+   "color": "#1e1e21"
+  },
+  {
+   "file": "thermalScrews2_30.stl",
+   "id": "thermalScrews2",
+   "color": "#9ea0aa"
+  },
+  {
+   "file": "cables2_31.stl",
+   "id": "cables2",
+   "color": "#eacc26"
+  },
+  {
+   "file": "thermal3_32.stl",
+   "id": "thermal3",
+   "color": "#195b66"
+  },
+  {
+   "file": "thermal3_33.stl",
+   "id": "thermal3",
+   "color": "#33bfcc"
+  },
+  {
+   "file": "cables3_34.stl",
+   "id": "cables3",
+   "color": "#1e1e21"
+  },
+  {
+   "file": "thermalScrews3_35.stl",
+   "id": "thermalScrews3",
+   "color": "#9ea0aa"
+  },
+  {
+   "file": "cables3_36.stl",
+   "id": "cables3",
+   "color": "#eacc26"
+  },
+  {
+   "file": "muxPlugs_37.stl",
+   "id": "muxPlugs",
+   "color": "#3f99f2"
+  },
+  {
+   "file": "eventBolt_38.stl",
+   "id": "eventBolt",
+   "color": "#b2b5bc"
+  },
+  {
+   "file": "muxScrews_39.stl",
+   "id": "muxScrews",
+   "color": "#b2b5bc"
+  },
+  {
+   "file": "coverScrews_40.stl",
+   "id": "coverScrews",
+   "color": "#b2b5bc"
+  },
+  {
+   "file": "earScrews_41.stl",
+   "id": "earScrews",
+   "color": "#b2b5bc"
+  },
+  {
+   "file": "earNuts_42.stl",
+   "id": "earNuts",
+   "color": "#b2b5bc"
+  },
+  {
+   "file": "sideScrews_43.stl",
+   "id": "sideScrews",
+   "color": "#b2b5bc"
+  },
+  {
+   "file": "sideNuts_44.stl",
+   "id": "sideNuts",
+   "color": "#b2b5bc"
+  },
+  {
+   "file": "hook_45.stl",
+   "id": "hook",
+   "color": "#8c919b"
+  }
+ ],
+ "normals": {
+  "thermal1": [
+   -0.3420201433256687,
+   -0.9396926207859084,
+   0.0
+  ],
+  "thermal2": [
+   0.0,
+   -1.0,
+   0.0
+  ],
+  "thermal3": [
+   0.3420201433256687,
+   -0.9396926207859084,
+   0.0
+  ]
+ },
+ "anchors": {
+  "eventOut": [
+   -0.7500000000000036,
+   43.56,
+   79.5
+  ],
+  "rgbOut": [
+   37.25,
+   43.56,
+   62.312
+  ],
+  "muxOut": [
+   37.46634841965616,
+   46.56,
+   79.57
+  ],
+  "csi0": [
+   6.100000000000001,
+   72.46000000000001,
+   85.9
+  ],
+  "csi1": [
+   1.6500000000000021,
+   72.46000000000001,
+   85.9
+  ],
+  "gpio": [
+   43.9,
+   43.96,
+   41.5
+  ]
+ },
+ "centre": [
+  12.749999999999996,
+  50.28,
+  65.57
+ ]
+}

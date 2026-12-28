@@ -1,0 +1,159 @@
+{
+ "group": "g20261214T165552",
+ "model": null,
+ "min_score": null,
+ "duration_s": 141.4,
+ "rgb_images": 535,
+ "objects": 115,
+ "labelled_images": 107,
+ "kinds": 13,
+ "per_label": {
+  "potted plant": 45,
+  "bench": 27,
+  "person": 14,
+  "chair": 7,
+  "train": 6,
+  "couch": 4,
+  "laptop": 3,
+  "tv": 3,
+  "vase": 2,
+  "refrigerator": 1,
+  "airplane": 1,
+  "bed": 1,
+  "dining table": 1
+ },
+ "size": [
+  1014,
+  760
+ ],
+ "shots": [
+  {
+   "idx": 1,
+   "file": "label_001.jpg",
+   "source": "rgb_capture_0_1_1797256557047.jpg",
+   "t_s": 4.2,
+   "objects": [
+    {
+     "label": "bench",
+     "score": 0.68,
+     "box": [
+      0.0,
+      550.0,
+      279.0,
+      204.0
+     ]
+    }
+   ]
+  },
+  {
+   "idx": 34,
+   "file": "label_034.jpg",
+   "source": "rgb_capture_0_34_1797256565295.jpg",
+   "t_s": 12.45,
+   "objects": [
+    {
+     "label": "potted plant",
+     "score": 0.621,
+     "box": [
+      0.0,
+      477.0,
+      163.0,
+      270.0
+     ]
+    }
+   ]
+  },
+  {
+   "idx": 124,
+   "file": "label_124.jpg",
+   "source": "rgb_capture_0_124_1797256587787.jpg",
+   "t_s": 34.94,
+   "objects": [
+    {
+     "label": "potted plant",
+     "score": 0.68,
+     "box": [
+      747.0,
+      558.0,
+      162.0,
+      197.0
+     ]
+    }
+   ]
+  },
+  {
+   "idx": 506,
+   "file": "label_506.jpg",
+   "source": "rgb_capture_0_506_1797256691682.jpg",
+   "t_s": 138.83,
+   "objects": [
+    {
+     "label": "couch",
+     "score": 0.73,
+     "box": [
+      752.0,
+      404.0,
+      259.0,
+      209.0
+     ]
+    }
+   ]
+  },
+  {
+   "idx": 514,
+   "file": "label_514.jpg",
+   "source": "rgb_capture_0_514_1797256693682.jpg",
+   "t_s": 140.83,
+   "objects": [
+    {
+     "label": "potted plant",
+     "score": 0.562,
+     "box": [
+      555.0,
+      395.0,
+      211.0,
+      231.0
+     ]
+    },
+    {
+     "label": "chair",
+     "score": 0.5,
+     "box": [
+      266.0,
+      466.0,
+      207.0,
+      236.0
+     ]
+    }
+   ]
+  },
+  {
+   "idx": 515,
+   "file": "label_515.jpg",
+   "source": "rgb_capture_0_515_1797256693932.jpg",
+   "t_s": 141.08,
+   "objects": [
+    {
+     "label": "chair",
+     "score": 0.621,
+     "box": [
+      46.0,
+      380.0,
+      162.0,
+      256.0
+     ]
+    },
+    {
+     "label": "chair",
+     "score": 0.5,
+     "box": [
+      242.0,
+      397.0,
+      151.0,
+      243.0
+     ]
+    }
+   ]
+  }
+ ]
+}

@@ -7,7 +7,7 @@ Change SCENES here when a scene's length changes, then run this again.
 
   intro          soft pad and plucks
   recording      a light groove (no kick) so the paired cameras breathe
-  numbers        the kick drops
+  numbers        the kick drops; it keeps going under the labelled images
   assembly       claps join; full groove through the photos, phone and desktop
   last two bars  a riser builds
   outro          one hit on the logo, then the chord rings out
@@ -21,8 +21,8 @@ SR = 44100
 FPS = 30
 FADE = 12
 SCENES = {  # name: frames, in order
-    "intro": 75, "pairing": 210, "numbers": 150, "assembly": 546,
-    "device": 105, "phone": 130, "desktop": 180, "outro": 105,
+    "intro": 75, "pairing": 210, "numbers": 150, "labels": 242, "assembly": 546,
+    "device": 105, "phone": 130, "desktop": 255, "outro": 105,
 }
 start, t = {}, 0
 for name, n in SCENES.items():
@@ -32,7 +32,7 @@ TOTAL = (t + FADE) / FPS
 
 # bar 0 is the drop on the numbers cut, bar BARS_TO_HIT the hit on the outro cut
 GROOVE = start["numbers"]
-BARS_TO_HIT = 18
+BARS_TO_HIT = round((start["outro"] - GROOVE) / (4 * 60 / 122))  # whole bars, as close to 122 bpm as fits
 BAR = (start["outro"] - GROOVE) / BARS_TO_HIT
 BEAT = BAR / 4
 HIT = start["outro"]
