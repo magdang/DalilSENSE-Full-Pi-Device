@@ -15,7 +15,7 @@ I2C bus, mux and cameras (`mlxget_sim`).
 ## Global Constraints
 
 - Mux only. `tools/mlxget/jetson/` = files of `cmu-impactlab/mlxget` at `9fb61af`, byte for byte.
-- `repos/wearable` and everything in `data/` stay unchanged. No AI attribution in commits (AGENT.md).
+- `repos/wearable` and everything in `data/` stay unchanged. No AI attribution in commits.
 - Existing `sync.csv` columns keep their names and order. Event and RGB recording never wait for the thermal cameras.
 - Each test script finishes in about a minute.
 

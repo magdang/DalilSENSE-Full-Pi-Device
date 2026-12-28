@@ -1,53 +1,88 @@
-# DalilSENSE-Full-Pi-Device
+# DalilSENSE Pi
 
-Everything for the Raspberry Pi 5 wearable (IMPACTLab, DalilSENSE): GenX320 event camera, RGB camera and three thermal cameras, on a power bank.
-Plan and decisions: `docs/ADR-001-pi5-event-camera-wearable.md`; data size: `docs/ADR-002-event-data-size.md`. Rules for AI agents: `AGENT.md`.
+**A chest-worn recorder that captures event, RGB and thermal camera data on one clock.** Start it from your phone, walk, download. [Use it](#quick-start).
+
+<p align="center">
+  <a href="https://youtu.be/PWtL8BNmdjY"><img src="docs/images/hero.gif" width="640" alt="Animation: the parts of the wearable fly together, one caption at a time"></a><br>
+  <em><a href="https://youtu.be/PWtL8BNmdjY">Watch the video (57 seconds)</a>. It shows the device before the thermal cameras.</em>
+</p>
+
+Part of DalilSENSE at ImpactLab: wearable sensing that helps blind and low-vision people know what is around them. The thermal cameras are the newest part and have not run on the device yet.
+
+## How it works
+
+| 1. Wear it | 2. Press Start on your phone | 3. Download the recording |
+| --- | --- | --- |
+| ![The device held in a hand, its two cameras in front](docs/images/step-wear.jpg) | ![The dashboard: sensors, Start button and live views](docs/images/step-record.jpg) | ![The dashboard's list of recordings](docs/images/step-download.jpg) |
+| A Raspberry Pi 5 in a printed case, on a chest harness, powered by a USB-C power bank. | The Pi serves a web page with live views and every camera setting. | One file per recording, with a table that matches the cameras in time. |
+
+## What it records
+
+| Camera | You get | Looks like |
+| --- | --- | --- |
+| **Event**<br>Prophesee GenX320 | Every change in brightness, as it happens | <img src="docs/images/sensor-event.jpg" width="160" alt="Red and blue points outlining a waving hand"> |
+| **RGB**<br>Raspberry Pi AI Camera | 4 color images per second (1 to 30) | <img src="docs/images/sensor-rgb.jpg" width="200" alt="A hand in front of an office"> |
+| **Thermal**<br>3 × MLX90640 | 4 images per second from each, 32 × 24 temperatures | <img src="docs/images/sensor-thermal.jpg" width="200" alt="Drawing of the head: three thermal cameras above the other two"><br><sub>Drawing. Tested with simulated cameras only: not yet on the device</sub> |
+
+After each recording, `sync.csv` lists for every RGB image the event data and the thermal images of that moment.
+
+## Quick start
+
+1. Connect the power bank and wait for the Pi to start.
+2. On the same Wi-Fi, open **http://ershadpi.local**.
+3. Tick the cameras and press **Start recording**.
+4. Press **Stop recording**, then **Download**.
+
+<details>
+<summary>Set up a new Pi</summary>
+
+These steps come from the code and have not been tried on an empty Pi. You need Raspberry Pi OS with **kernel 6.12 or older**, and a user named `pi`.
+
+**1. Install the event camera's driver** in `~/rpi-sensor-drivers`: steps 1 and 2 of [Prophesee's guide](https://github.com/prophesee-ai/rpi-sensor-drivers#readme).
+
+**2. Install what the RGB camera needs.**
+
+```sh
+sudo apt install python3-picamera2 python3-numpy python3-pil imx500-all
+```
+
+**3. Copy the tools and build the recorders.**
+
+```sh
+git clone https://github.com/cmu-impactlab/DalilSENSE-Full-Pi-Device.git
+cp -r DalilSENSE-Full-Pi-Device/tools ~/
+make -C ~/tools/evtget
+make -C ~/tools/mlxget
+```
+
+**4. Start the dashboard now and at every boot.**
+
+```sh
+sudo cp ~/tools/dashboard/dalil-dashboard.service /etc/systemd/system/
+sudo systemctl enable --now dalil-dashboard
+```
+
+**5. Wire the thermal cameras**, if you have them: [wiring and first check](tools/mlxget/README.md).
+
+</details>
+
+## What is in here
 
 | Folder | Contents |
-|---|---|
-| `repos/wearable` | Dashboard + recording (branch `jetson-nov-2026`); tools in `services/` (rgbget, imuget, mlxget, zedget) at their latest `main` |
-| `third_party/rpi-sensor-drivers` | Prophesee GenX320 driver (needs kernel ≤ 6.12) |
-| `tools/evtget` | Event recorder (C): `events.raw` + `frames.csv` + `run.json`; `check_raw.py` decodes and checks a recording |
-| `tools/mlxget` | Thermal recorder (C) for three MLX90640 behind a mux: the Jetson's driver, wiring and files; wiring and first check in its README |
-| `tools/dashboard` | Pi dashboard (`dashboard.py` + boot service): live event view, Start/Stop, downloads, power/Wi-Fi status at `http://ershadpi.local` |
-| `tools/event-camera` | Live event view (`evt_live.py`, also follows evtget's preview file) + boot service |
-| `hardware/case` | 3D case: `Case Body Pi5` (body, middle frame, fit test); its scripts import from `Case Body V3` |
-| `docs` | ADR-001 (plan), ADR-002 (data size) |
-| `data` | Recordings, one folder per recording (below) |
+| --- | --- |
+| [`tools`](tools) | The dashboard and one recorder per camera: [events](tools/evtget/README.md), RGB, [thermal](tools/mlxget/README.md) |
+| [`hardware/case`](hardware/case) | The 3D-printed case; the one in use is `Compact Pi5` |
+| [`docs`](docs) | [Specifications, file formats and open work](docs/specifications.md), and the decisions behind them |
+| [`demo-video`](demo-video/README.md) | The video above, as code |
+| `repos`, `third_party` | The Jetson wearable this follows, and the event camera's driver |
 
-## What we have built
+## Credits
 
-- **Recorder.** `evtget` (C) records the event camera to `events.raw` + `frames.csv` with no dropped buffers. `rgbget_pi.py` records the RGB camera on the same kernel clock. `mlxget_pi` (C) records three thermal cameras through a mux, as on the Jetson and in the same files (**tested with simulated cameras only, not yet on the Pi**). After Stop, `sync-<group>/sync.csv` pairs every RGB image with the event data and the thermal images of that moment.
-- **Dashboard** at `http://ershadpi.local` (boot service): Start/Stop from a phone, live views of all cameras (event and RGB at about 30 frames/s, thermal at 4), every camera setting on the page, object detection on the RGB camera's chip (off by default), named recordings with one-click downloads, and power, temperature, Wi-Fi and disk status.
-- **Cases.** `Case Body Pi5` (115 × 100 mm) and the smaller `Compact Pi5` (97 × 70.5 mm). Each is three printed parts: a body, a snap-on middle frame and a sensor head. The compact case hangs from the harness hook with the USB-C socket facing down. The head for the thermal cameras (`thermal_head.py`, not printed yet) adds three of them and their mux in a dome above the event and RGB cameras.
-- **Demo video** (`demo-video/`, Remotion): 3D assembly, dashboard and a real recording.
+Created by Marco Casagrande. Made at CMU-Q.
 
-## Wearable specifications
-
-| | |
-|---|---|
-| Computer | Raspberry Pi 5 with Active Cooler and AI HAT+ 2 (Hailo-10H) on 16 mm spacers; kernel 6.12 (the GenX320 driver needs ≤ 6.12) |
-| Event camera | Prophesee GenX320, 320 × 320 pixels; EVT3 by default (EVT2.1 and EVT2 selectable); on-chip rate cap, six biases, region of interest |
-| RGB camera | Raspberry Pi AI Camera (IMX500): 1–30 images/s saved, evenly spaced (default 4); 507 × 380, 1014 × 760 (default) or 2028 × 1520; JPG or PNG |
-| Thermal cameras | 3 × MLX90640 (32 × 24 pixels), 20° apart, behind a TCA9548A mux on I2C 1; 4 images/s each; temperatures as JSON (default) or color TIFF |
-| Sync | Event buffers and RGB frames carry the same kernel clock (CLOCK_MONOTONIC); one `sync.csv` per recording |
-| Data size | EVT3 ≈ 4.2 bytes/event in motion (≈ 3 with `zstd`). A 10-minute walk ≈ 0.6 GB for a still scene, ≈ 1.5 GB at 0.6 M events/s (measured 2026-12-11, ADR-002) |
-| Live view | Event 30 frames/s, RGB 28 frames/s over Wi-Fi (measured 2026-12-13) |
-| Power | USB-C power bank, 5 V. The Pi 5 asks for 5 V / 5 A; 3 A banks work but limit USB current |
-| Mounting | Compact case on the chest harness hook; sensor head holds the event and RGB cameras side by side, with an optional dome of 3 × MLX90640 thermal boards, 20° apart, that covers the RGB camera's view |
-
-Not done yet: the thermal cameras' first check on the Pi (`tools/mlxget/README.md`), the 10-minute walking test on the power bank, the flash test for the RGB ↔ event offset, the JSON/HDF5 converter (`evt-json-<group>/` below is not written yet), and RGB ↔ event calibration. The Active Cooler fan reads 0 rpm even when driven (`dtparam=cooling_fan=on` is set): check its cable.
-
-## `data/<group>/` (group = Start click time, e.g. `g20261211T091500Z`)
-
-```
-run.json                   Start/Stop click times (wall ms + monotonic ns)
-evt-<group>/events.raw     raw events (EVT3 by default), the original record
-evt-<group>/frames.csv     per camera buffer: seq, mono_ns, wall_ms, offset, length, sensor_us
-rgb-<group>/rgb_capture_0_<idx>_<ms>.jpg
-thermal-<group>/data_capture_<port>_<idx>_<ms>.json   768 temperatures (Jetson format), 4 per second and camera
-evt-json-<group>/evt_capture_<idx>_<ms>.json   events per RGB image (made after the run)
-sync-<group>/sync.csv      one row per RGB image: the event buffer and thermal images nearest in time (Jetson format, written after Stop)
-```
-
-`<ms>` = wall clock (Unix ms); `t_rel_ms` = ms since the Start click. Don't edit recordings; copy them to analyse.
+<p>
+  <img src="tools/dashboard/logos/impactlab.png" height="44" alt="ImpactLab">&nbsp;&nbsp;&nbsp;
+  <img src="tools/dashboard/logos/cmu-qatar.webp" height="30" alt="Carnegie Mellon University Qatar">&nbsp;&nbsp;&nbsp;
+  <img src="tools/dashboard/logos/cs-cmu-qatar.webp" height="52" alt="Computer Science, Carnegie Mellon University in Qatar">&nbsp;&nbsp;&nbsp;
+  <img src="tools/dashboard/logos/s3d.png" height="42" alt="S3D, Software and Societal Systems Department">
+</p>
