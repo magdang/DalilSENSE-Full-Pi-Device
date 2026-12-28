@@ -638,7 +638,9 @@ class SideRecorder:
             return code
 
     def stop_all(self):
+        """The dashboard is closing: stop, and keep watch() from bringing the live view back."""
         with self.lock:
+            self.retry_at = float("inf")
             self._stop_proc(10)
             self.mode = "off"
 

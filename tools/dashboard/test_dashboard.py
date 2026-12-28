@@ -264,6 +264,26 @@ class Faults(unittest.TestCase):
         self.assertIsNone(json.loads((d.g / "run.json").read_text())["thermal"])
 
 
+class Shutdown(unittest.TestCase):
+    def test_no_recorder_is_started_again_while_closing(self):
+        """The watcher brings a stopped live view back within a second; after stop_all it must not."""
+        code = ("import threading, time, dashboard as d\n"
+                "for r in (d.RGBREC, d.THERMREC):\n"
+                "    r.start_live(); assert r.proc\n"
+                "    threading.Thread(target=r.watch, daemon=True).start()\n"
+                "    r.stop_all()\n"
+                "time.sleep(2.5)\n"
+                "back = [r.NAME for r in (d.RGBREC, d.THERMREC) if r.proc]\n"
+                "for r in (d.RGBREC, d.THERMREC): r._stop_proc(10)\n"
+                "print('started again:', back)")
+        tmp = Path(TMP.name) / "shutdown"
+        tmp.mkdir()
+        env = dict(os.environ, DALIL_RGB_ARGS="--fake", DALIL_MLXGET=str(MLXGET / "mlxget_sim"), DALIL_SETTINGS=str(tmp / "s.json"),
+                   **{"DALIL_" + k: str(tmp / k) for k in ("STATUS", "RGB_STATUS", "RGB_PREVIEW", "THERMAL_STATUS", "THERMAL_VIEW")})
+        r = subprocess.run([sys.executable, "-c", code], cwd=HERE, env=env, capture_output=True, text=True, timeout=40)
+        self.assertEqual(r.stdout.strip(), "started again: []", r.stderr)
+
+
 if __name__ == "__main__":
     subprocess.run(["make", "-s", "-C", str(MLXGET), "mlxget_sim"], check=True)
     unittest.main()
