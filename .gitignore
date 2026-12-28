@@ -8,3 +8,7 @@ __pycache__/
 # evtget build outputs
 tools/evtget/evtget
 tools/evtget/test_parse
+# mlxget build outputs
+tools/mlxget/mlxget_pi
+tools/mlxget/mlxget_sim
+tools/mlxget/*.o
