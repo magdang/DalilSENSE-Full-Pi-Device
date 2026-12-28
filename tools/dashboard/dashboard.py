@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""DalilSENSE Pi 5 dashboard: record the event camera (and, if ticked, the RGB camera) and watch
-them live from a phone.
+"""DalilSENSE Pi 5 dashboard: record the event camera (and, if ticked, the RGB and thermal cameras) and
+watch them live from a phone.
 
     python3 ~/tools/dashboard/dashboard.py          # then open http://<pi-address>:8080
 
 What it does
-  * Live view of both cameras, about 30 frames a second (works also while recording). evtget paints
+  * Live view of the event and RGB cameras, about 30 frames a second (works also while recording). evtget paints
     a picture of the events 30 times a second into a RAM file (--view); rgbget_pi puts a small JPEG
     of every camera frame into another. This server waits for each new file and sends it on with
     the time the camera took it (newest frame only, so a slow phone never builds up delay). The
@@ -16,19 +16,25 @@ What it does
   * RGB camera (Raspberry Pi AI Camera): tools/rgbget/rgbget_pi.py shows it live and, when
     "RGB camera" is ticked, saves images into ~/data/<group>/rgb-<group>/ during the
     same Start..Stop. Both recorders stamp their data on the same kernel clock.
+  * Thermal cameras (three MLX90640 behind a mux, wired as on the Jetson): tools/mlxget/mlxget_pi shows
+    them live, side by side and turned upright, and, when "Thermal cameras" is ticked, saves their
+    images into ~/data/<group>/thermal-<group>/ in the Jetson's files. If one camera is missing, the
+    others go on and the page says which one it is. Without the program (not built) the page has no
+    thermal part.
   * Status: recording time, events/s, MB/s, dropped buffers, power (under-voltage flags,
     input voltage when readable), temperature, disk space, Wi-Fi.
-  * After Stop: sync-<group>/sync.csv pairs every RGB image with the event data of that moment,
-    in the Jetson dashboard's format (see pisync.py).
+  * After Stop: sync-<group>/sync.csv pairs every RGB image with the event data and the thermal images
+    of that moment, in the Jetson dashboard's format (see pisync.py).
   * A recording can be given a name on the page ("Name" / "Rename" in the list). The name is kept in
     <group>/run.json ("name"), shown in the list and put into the download's file name
     (<group>_<name>.tar). Folder names never change, so the data keeps the Jetson's layout.
   * Recordings list with one-click download (one .tar per recording). Folder names follow the
-    Jetson: ~/data/<group>/evt-<group>/, rgb-<group>/, sync-<group>/sync.csv, run.json.
+    Jetson: ~/data/<group>/evt-<group>/, rgb-<group>/, thermal-<group>/, sync-<group>/sync.csv, run.json.
   * Camera settings on the page ("Show settings" in the Record box), no code to change: for the event
     camera the rate cap, the six biases, the data format and the live view's rotation; for the RGB
     camera images per second, size, file format, exposure, white balance, the picture's look and object
-    detection (run by the AI Camera's own chip; the page draws the boxes, the Pi draws nothing).
+    detection (run by the AI Camera's own chip; the page draws the boxes, the Pi draws nothing); for the
+    thermal cameras the mux ports, the file format and the live view's rotation.
     A change is kept on the Pi (~/.config/dalil/dashboard.json), restarts that camera's live view so it
     shows at once, and is written into every recording: <group>/run.json ("settings"), the event
     recorder's run.json (the values read back from the camera) and the RGB recorder's run.json.
@@ -38,10 +44,11 @@ What it does
     logos at the bottom (files in logos/).
 
 Only Python's standard library + numpy + Pillow. Settings can be changed with
-environment variables (DALIL_PORT, DALIL_DATA, DALIL_EVTGET; DALIL_RGB=0 to hide the RGB camera). The
-camera settings' first values can be given the same way (DALIL_FORMAT, DALIL_ERC, DALIL_VIEW_FPS,
-DALIL_ROTATE, DALIL_MIRROR, DALIL_RGB_SIZE, DALIL_RGB_FPS, DALIL_RGB_FORMAT, DALIL_RGB_ROTATE); what
-is chosen on the page replaces them.
+environment variables (DALIL_PORT, DALIL_DATA, DALIL_EVTGET; DALIL_RGB=0 or DALIL_THERMAL=0 to hide
+the RGB or the thermal cameras). The camera settings' first values can be given the same way
+(DALIL_FORMAT, DALIL_ERC, DALIL_VIEW_FPS, DALIL_ROTATE, DALIL_MIRROR, DALIL_RGB_SIZE, DALIL_RGB_FPS,
+DALIL_RGB_FORMAT, DALIL_RGB_ROTATE, DALIL_THERMAL_PORTS, DALIL_THERMAL_ROTATE); what is chosen on the
+page replaces them.
 """
 import ctypes
 import glob
@@ -98,6 +105,13 @@ RGB_ARGS = os.environ.get("DALIL_RGB_ARGS", "")          # extra rgbget_pi optio
 DETECT_DIR = Path(os.environ.get("DALIL_DETECT_DIR", "/usr/share/imx500-models"))   # the AI Camera's ready-made models
 RGB_PREVIEW = os.environ.get("DALIL_RGB_PREVIEW", "/dev/shm/dalil_rgb_preview.jpg")
 RGB_STATUS = os.environ.get("DALIL_RGB_STATUS", "/dev/shm/dalil_rgb_status.json")
+# Thermal cameras (MLX90640 behind a TCA9548A mux, as on the Jetson), recorded by tools/mlxget/mlxget_pi
+THERMAL = os.environ.get("DALIL_THERMAL", "1") == "1"    # 0 = this device has no thermal cameras
+MLXGET = os.environ.get("DALIL_MLXGET", str(HERE.parent / "mlxget" / "mlxget_pi"))
+THERMAL_PORTS = os.environ.get("DALIL_THERMAL_PORTS", "2,5,4")      # mux ports from left to right (the Jetson's: 2, 5, 4)
+THERMAL_ROTATE = os.environ.get("DALIL_THERMAL_ROTATE", "90")       # live view only: the head holds the boards upright
+THERMAL_VIEW = os.environ.get("DALIL_THERMAL_VIEW", "/dev/shm/dalil_thermal_view.bin")
+THERMAL_STATUS = os.environ.get("DALIL_THERMAL_STATUS", "/dev/shm/dalil_thermal_status.json")
 SETTINGS = Path(os.environ.get("DALIL_SETTINGS", HOME / ".config" / "dalil" / "dashboard.json"))
 LOGOS = HERE / "logos"                                   # ImpactLab and CMU-Q logos for the page (served, so it works offline)
 
@@ -129,9 +143,17 @@ def _first(value, choices, fallback):
     return value if value in choices else fallback
 
 
+def mux_ports(text):
+    """"2,5,4" or "2 5 4" -> "2,5,4"; ValueError if these are not different numbers from 0 to 7."""
+    ports = [t for t in re.split(r"[,\s]+", str(text)) if t]
+    if not ports or len(set(ports)) != len(ports) or not all(re.fullmatch("[0-7]", t) for t in ports):
+        raise ValueError("mux ports must be different numbers from 0 to 7, from the left camera to the right one, like 2,5,4")
+    return ",".join(ports)
+
+
 def _spec():
     """Every setting of the page: kind, default, range or choices, the words used in an error, and which
-    camera's live view must restart to show a change ("evt", "rgb" or none)."""
+    camera's live view must restart to show a change ("evt", "rgb", "thermal" or none)."""
     def num(name, default, lo, hi, cam, kind="num"):
         return {"kind": kind, "default": default, "lo": lo, "hi": hi, "name": name, "cam": cam}
 
@@ -186,6 +208,16 @@ def _spec():
         "evt_view_mirror": flag("live view mirror", MIRROR, None),
         "evt_view_fps": num("live view pictures per second", view_fps, 5, 60, "evt", "int"),
     }
+    # thermal cameras
+    try:
+        ports = mux_ports(THERMAL_PORTS)
+    except ValueError:
+        ports = "2,5,4"
+    sp["record_thermal"] = flag("thermal cameras", True, None)
+    sp["thermal_ports"] = {"kind": "ports", "default": ports, "name": "mux ports", "cam": "thermal"}
+    sp["thermal_format"] = pick("file format", "json", ("json", "tif"), None)
+    sp["thermal_rotate"] = pick("live view rotation", _first(THERMAL_ROTATE, ("0", "90", "180", "270"), "90"),
+                                ("0", "90", "180", "270"), None)
     for name, lo, hi, default in EVT_BIASES:
         sp["evt_" + name] = num(name, default, lo, hi, "evt", "int")
     # region of interest: one window; the driver wants left + width and top + height at most 319
@@ -221,6 +253,8 @@ class Settings:
         sp = self.spec[k]
         if sp["kind"] == "bool":
             return val in (True, 1, "1", "true", "on")
+        if sp["kind"] == "ports":
+            return mux_ports(val)
         if sp["kind"] == "choice":
             if str(val) not in sp["choices"]:
                 raise ValueError("%s must be one of %s" % (sp["name"], ", ".join(sp["choices"])))
@@ -259,10 +293,10 @@ class Settings:
             pass
 
     def change(self, asked, reset=None):
-        """Values from the page ({key: text}); reset = "evt" or "rgb" puts that camera back to its defaults.
+        """Values from the page ({key: text}); reset = "evt", "rgb" or "thermal" puts that camera back to its defaults.
         Nothing changes if one value is wrong (ValueError). Returns the cameras whose live view must restart."""
         new = {}
-        if reset in ("evt", "rgb"):
+        if reset in ("evt", "rgb", "thermal"):
             new.update({k: sp["default"] for k, sp in self.spec.items() if k.startswith(reset + "_")})
         for k, val in asked.items():
             if k not in self.spec:
@@ -473,14 +507,17 @@ class Recorder:
                                         "top": c["evt_roi_y"], "width": c["evt_roi_w"], "height": c["evt_roi_h"]},
                                     "ranges_from": CFG.limits_from},
                    "rgb": RGBREC.settings() if RGBREC.will_record() else None,
+                   "thermal": THERMREC.settings() if THERMREC.will_record() else None,
                    "settings": c,                        # everything chosen on the page for this recording
                    "settings_note": "settings = the page's values at Start. What the cameras really used: "
                                     "evt-<group>/run.json camera_controls (read back from the event camera) and "
-                                    "rgb-<group>/run.json picture, controls_sent, camera_reported."}
+                                    "rgb-<group>/run.json picture, controls_sent, camera_reported. Thermal cameras found: "
+                                    "thermal-<group>/run.json cameras."}
             (gdir / "run.json").write_text(json.dumps(run, indent=2))
             self.proc = self._spawn(["-o", str(gdir / ("evt-" + group)), "--min-free-gb", "2"], gdir / "evtget.log")
             self.mode, self.group, self.started_mono, self.error = "recording", group, time.monotonic(), ""
             RGBREC.start_recording(gdir)                 # after evtget, so the events never wait for it
+            THERMREC.start_recording(gdir)
             return group
 
     def stop_recording(self, reason="stop click"):
@@ -490,18 +527,21 @@ class Recorder:
             click_wall, click_mono = now_wall_ms(), time.monotonic_ns()
             code = self._stop_proc(60)
             rgb_code = RGBREC.stop_recording()
+            thermal_code = THERMREC.stop_recording()
             gdir = DATA / self.group
             try:
                 run = json.loads((gdir / "run.json").read_text())
             except (OSError, ValueError):
                 run = {}
             run.update({"stop_click_wall_ms": click_wall, "stop_click_mono_ns": click_mono,
-                        "stop_reason": reason, "evtget_exit_code": code, "rgbget_exit_code": rgb_code})
+                        "stop_reason": reason, "evtget_exit_code": code, "rgbget_exit_code": rgb_code,
+                        "mlxget_exit_code": thermal_code})
             (gdir / "run.json").write_text(json.dumps(run, indent=2))
             group = self.group
             self.mode, self.group, self.started_mono = "off", None, None
         self.start_live()
         RGBREC.start_live()
+        THERMREC.start_live()
         threading.Thread(target=write_sync, args=(gdir,), daemon=True).start()
         return group
 
@@ -522,8 +562,10 @@ class Recorder:
                 self.start_live()
 
 
-class RgbRecorder:
-    """Owns the one rgbget_pi process (RGB camera): live-only when idle, recording when ticked."""
+class SideRecorder:
+    """Owns the one recorder process of a camera that records next to the event camera: live-only when idle,
+    recording when ticked. The class of each camera says which program it is and how to call it."""
+    SENSOR = NAME = LOG = STATUS = WANT = ""             # folder name, name in messages, log file, status file, setting
 
     def __init__(self):
         self.lock = threading.RLock()
@@ -534,52 +576,30 @@ class RgbRecorder:
         self.rec_code = None         # exit code of a recording that ended by itself
 
     def available(self):
-        return RGB and os.path.exists(RGBGET)
+        raise NotImplementedError
+
+    def command(self):
+        raise NotImplementedError
 
     def will_record(self):
-        return self.available() and CFG["record_rgb"]
+        return self.available() and CFG[self.WANT]
 
-    def settings(self):
-        c = CFG.get()
-        manual = c["rgb_exposure"] == "manual"
-        return {"recorder": "rgbget_pi", "size": c["rgb_size"], "save_fps": c["rgb_fps"], "format": c["rgb_format"],
-                "jpeg_quality": c["rgb_quality"] if c["rgb_format"] == "jpg" else None,
-                "rotate_deg": int(c["rgb_rotate"]), "exposure": c["rgb_exposure"],
-                "exposure_mode": None if manual else c["rgb_exposure_mode"],
-                "exposure_compensation_ev": None if manual else c["rgb_ev"],
-                "exposure_ms": c["rgb_exposure_ms"] if manual else None, "gain": c["rgb_gain"] if manual else None,
-                "white_balance": c["rgb_awb"],
-                "red_gain": c["rgb_red_gain"] if c["rgb_awb"] == "manual" else None,
-                "blue_gain": c["rgb_blue_gain"] if c["rgb_awb"] == "manual" else None,
-                "brightness": c["rgb_brightness"], "contrast": c["rgb_contrast"],
-                "saturation": c["rgb_saturation"], "sharpness": c["rgb_sharpness"],
-                "object_detection": None if c["rgb_detect"] == "off" else {
-                    "model": c["rgb_detect"], "min_score": c["rgb_detect_min"], "max_objects_per_image": c["rgb_detect_max"]}}
+    def status(self):
+        return read_json(self.STATUS)
 
     def _spawn(self, args, log_path=None):
-        c = CFG.get()
-        cmd = [sys.executable, "-u", RGBGET, "--size", c["rgb_size"], "--save-fps", "%g" % c["rgb_fps"],
-               "--format", c["rgb_format"], "--quality", str(c["rgb_quality"]), "--rotate", c["rgb_rotate"],
-               "--exposure", c["rgb_exposure_mode"], "--awb", c["rgb_awb"],
-               "--red-gain=%g" % c["rgb_red_gain"], "--blue-gain=%g" % c["rgb_blue_gain"],
-               "--brightness=%g" % c["rgb_brightness"], "--contrast=%g" % c["rgb_contrast"],
-               "--saturation=%g" % c["rgb_saturation"], "--sharpness=%g" % c["rgb_sharpness"]]
-        if c["rgb_exposure"] == "manual":
-            cmd += ["--exposure-ms=%g" % c["rgb_exposure_ms"], "--gain=%g" % c["rgb_gain"]]
-        else:
-            cmd += ["--ev=%g" % c["rgb_ev"]]
-        if c["rgb_detect"] != "off":
-            cmd += ["--detect", c["rgb_detect"] if c["rgb_detect"] == "fake" else str(DETECT_DIR / c["rgb_detect"]),
-                    "--detect-min=%g" % c["rgb_detect_min"], "--detect-max=%d" % c["rgb_detect_max"]]
-        cmd += ["--preview", RGB_PREVIEW, "--preview-fps", str(c["rgb_view_fps"]), "--status", RGB_STATUS] + shlex.split(RGB_ARGS) + args
         log = open(log_path, "ab") if log_path else subprocess.DEVNULL
-        return subprocess.Popen(cmd, stdout=log, stderr=log if log_path else subprocess.DEVNULL)
+        try:
+            return subprocess.Popen(self.command() + args, stdout=log, stderr=log)
+        finally:
+            if log_path:
+                log.close()
 
     def _stop_proc(self, timeout):
         p = self.proc
         self.proc = None
         if p and p.poll() is None:
-            p.send_signal(signal.SIGINT)                 # rgbget_pi finishes its files cleanly
+            p.send_signal(signal.SIGINT)                 # the recorder finishes its files cleanly
             try:
                 p.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
@@ -593,7 +613,7 @@ class RgbRecorder:
                 return
             self._stop_proc(10)
             try:
-                os.remove(RGB_STATUS)
+                os.remove(self.STATUS)
             except OSError:
                 pass
             self.proc = self._spawn(["-l"])
@@ -604,7 +624,7 @@ class RgbRecorder:
             if not self.will_record():
                 return False
             self._stop_proc(10)
-            self.proc = self._spawn(["-o", str(gdir / ("rgb-" + gdir.name)), "--min-free-gb", "2"], gdir / "rgbget.log")
+            self.proc = self._spawn(["-o", str(gdir / ("%s-%s" % (self.SENSOR, gdir.name))), "--min-free-gb", "2"], gdir / self.LOG)
             self.mode, self.error, self.rec_code = "recording", "", None
             return True
 
@@ -623,24 +643,25 @@ class RgbRecorder:
             self.mode = "off"
 
     def watch(self):
-        """Bring the RGB live view back if rgbget_pi stops; say why if the camera is missing."""
+        """Bring the live view back if the recorder stops; say why if the camera is missing."""
         while True:
             time.sleep(1)
             with self.lock:
                 p = self.proc
                 if p is not None and p.poll() is None and self.mode == "live" and self.error \
-                        and rgb_status().get("mode") == "live":
+                        and self.status().get("mode") == "live":
                     self.error = ""                      # the camera is back
                 if p is not None and p.poll() is not None:
                     self.proc = None
                     missing = p.returncode == 4
+                    why = self.status().get("error") or ""
                     if self.mode == "recording":
                         self.rec_code = p.returncode
-                        self.error = "RGB recording ended by itself (exit %s): see rgbget.log" % p.returncode
+                        self.error = "%s recording ended by itself (exit %s): %s" % (self.NAME, p.returncode, why or "see " + self.LOG)
                     elif missing:
-                        self.error = rgb_status().get("error") or "RGB camera not found"
+                        self.error = why or "%s camera not found" % self.NAME
                     else:
-                        self.error = "RGB live view stopped (exit %s); restarting" % p.returncode
+                        self.error = "%s live view stopped (exit %s); restarting" % (self.NAME, p.returncode)
                     self.mode = "off"
                     self.retry_at = time.monotonic() + (30 if missing else 3)
                     continue
@@ -649,10 +670,70 @@ class RgbRecorder:
                 self.start_live()
 
 
+class RgbRecorder(SideRecorder):
+    """The RGB camera: rgbget_pi."""
+    SENSOR, NAME, LOG, STATUS, WANT = "rgb", "RGB", "rgbget.log", RGB_STATUS, "record_rgb"
+
+    def available(self):
+        return RGB and os.path.exists(RGBGET)
+
+    def settings(self):
+        c = CFG.get()
+        manual = c["rgb_exposure"] == "manual"
+        return {"recorder": "rgbget_pi", "size": c["rgb_size"], "save_fps": c["rgb_fps"], "format": c["rgb_format"],
+                "jpeg_quality": c["rgb_quality"] if c["rgb_format"] == "jpg" else None,
+                "rotate_deg": int(c["rgb_rotate"]), "exposure": c["rgb_exposure"],
+                "exposure_mode": None if manual else c["rgb_exposure_mode"],
+                "exposure_compensation_ev": None if manual else c["rgb_ev"],
+                "exposure_ms": c["rgb_exposure_ms"] if manual else None, "gain": c["rgb_gain"] if manual else None,
+                "white_balance": c["rgb_awb"],
+                "red_gain": c["rgb_red_gain"] if c["rgb_awb"] == "manual" else None,
+                "blue_gain": c["rgb_blue_gain"] if c["rgb_awb"] == "manual" else None,
+                "brightness": c["rgb_brightness"], "contrast": c["rgb_contrast"],
+                "saturation": c["rgb_saturation"], "sharpness": c["rgb_sharpness"],
+                "object_detection": None if c["rgb_detect"] == "off" else {
+                    "model": c["rgb_detect"], "min_score": c["rgb_detect_min"], "max_objects_per_image": c["rgb_detect_max"]}}
+
+    def command(self):
+        c = CFG.get()
+        cmd = [sys.executable, "-u", RGBGET, "--size", c["rgb_size"], "--save-fps", "%g" % c["rgb_fps"],
+               "--format", c["rgb_format"], "--quality", str(c["rgb_quality"]), "--rotate", c["rgb_rotate"],
+               "--exposure", c["rgb_exposure_mode"], "--awb", c["rgb_awb"],
+               "--red-gain=%g" % c["rgb_red_gain"], "--blue-gain=%g" % c["rgb_blue_gain"],
+               "--brightness=%g" % c["rgb_brightness"], "--contrast=%g" % c["rgb_contrast"],
+               "--saturation=%g" % c["rgb_saturation"], "--sharpness=%g" % c["rgb_sharpness"]]
+        if c["rgb_exposure"] == "manual":
+            cmd += ["--exposure-ms=%g" % c["rgb_exposure_ms"], "--gain=%g" % c["rgb_gain"]]
+        else:
+            cmd += ["--ev=%g" % c["rgb_ev"]]
+        if c["rgb_detect"] != "off":
+            cmd += ["--detect", c["rgb_detect"] if c["rgb_detect"] == "fake" else str(DETECT_DIR / c["rgb_detect"]),
+                    "--detect-min=%g" % c["rgb_detect_min"], "--detect-max=%d" % c["rgb_detect_max"]]
+        return cmd + ["--preview", RGB_PREVIEW, "--preview-fps", str(c["rgb_view_fps"]), "--status", RGB_STATUS] + shlex.split(RGB_ARGS)
+
+
+class ThermalRecorder(SideRecorder):
+    """The thermal cameras behind the mux: mlxget_pi."""
+    SENSOR, NAME, LOG, STATUS, WANT = "thermal", "Thermal", "mlxget.log", THERMAL_STATUS, "record_thermal"
+
+    def available(self):
+        return THERMAL and os.path.exists(MLXGET)
+
+    def settings(self):
+        c = CFG.get()
+        return {"recorder": "mlxget_pi", "mux_ports_left_to_right": [int(p) for p in c["thermal_ports"].split(",")],
+                "images_per_s": 4, "format": c["thermal_format"]}
+
+    def command(self):
+        c = CFG.get()
+        return [MLXGET, "--ports", c["thermal_ports"], "--format", c["thermal_format"], "--view", THERMAL_VIEW, "--status", THERMAL_STATUS]
+
+
 CFG = Settings()
 LIVE_LOG = STATUS + ".log"       # what evtget printed in the live view (why it stopped, if it did)
 REC = Recorder()
 RGBREC = RgbRecorder()
+THERMREC = ThermalRecorder()
 
 
 # ---------------------------------------------------------------- live view
@@ -783,6 +864,41 @@ class RgbView(View):
 RGBVIEW = RgbView(RGB_PREVIEW)
 
 
+class ThermalView(View):
+    """Thermal cameras. mlxget_pi replaces a RAM file after every round (--view: a 32-byte header, then per camera
+    12 bytes and 32 x 24 painted pixels). Here they are turned upright, enlarged and put side by side, from left to
+    right; a camera without an image keeps its place as a gray tile."""
+    SCALE, GAP, GRAY = 10, 8, (230, 230, 230)
+
+    def run(self):
+        watch = FileWatch(THERMAL_VIEW)
+        while True:
+            data = watch.read()
+            if not data or len(data) < 32 or data[:4] != b"THV1":
+                continue
+            n, w, h, _, mono_ns = struct.unpack_from("<HHHHQ", data, 4)
+            if n and len(data) >= 32 + n * (12 + w * h * 3):
+                self.put(self._encode(data, n, w, h), mono_ns / 1e9)
+
+    def _encode(self, data, n, w, h):
+        quarter = int(CFG["thermal_rotate"]) // 90
+        tw, th = (h * self.SCALE, w * self.SCALE) if quarter % 2 else (w * self.SCALE, h * self.SCALE)
+        out = Image.new("RGB", (n * tw + (n - 1) * self.GAP, th), "white")
+        for k in range(n):
+            at = 32 + k * (12 + w * h * 3)
+            tile = Image.new("RGB", (tw, th), self.GRAY)
+            if data[at + 1] == 1:
+                px = np.rot90(np.frombuffer(data, np.uint8, w * h * 3, at + 12).reshape(h, w, 3), -quarter % 4)
+                tile = Image.fromarray(np.ascontiguousarray(px)).resize((tw, th), Image.BICUBIC)
+            out.paste(tile, (k * (tw + self.GAP), 0))
+        jpeg = io.BytesIO()
+        out.save(jpeg, "JPEG", quality=80)
+        return jpeg.getvalue()
+
+
+THERMALVIEW = ThermalView()
+
+
 # ---------------------------------------------------------------- status
 def read_cmd(cmd, timeout=2):
     try:
@@ -856,13 +972,6 @@ def evt_status():
         return {}
 
 
-def rgb_status():
-    try:
-        return json.loads(Path(RGB_STATUS).read_text())
-    except (OSError, ValueError):
-        return {}
-
-
 def read_json(path):
     try:
         v = json.loads(Path(path).read_text())
@@ -887,7 +996,7 @@ def groups():
 
 
 def recordings():
-    """One row per sensor folder (evt-<group>, rgb-<group>, sync-<group>), newest recording first."""
+    """One row per sensor folder (evt-, rgb-, thermal-, sync-<group>), newest recording first."""
     out = []
     for g in groups():
         run = read_json(g / "run.json")
@@ -895,16 +1004,16 @@ def recordings():
         start, stop = run.get("start_click_wall_ms"), run.get("stop_click_wall_ms")
         base = {"group": g.name, "label": run.get("name") or "", "started_ms": start, "finished_ms": stop}
         clicks_s = (stop - start) / 1000 if start and stop else None
-        for sensor in ("evt", "rgb"):
+        for sensor, side in (("evt", None), ("rgb", RGBREC), ("thermal", THERMREC)):
             d = pisync.sensor_dir(g, sensor)
             if d is None:
                 continue
             r = read_json(d / "run.json")
-            if sensor == "rgb" and r.get("frames_saved") is not None:      # thousands of images: don't walk them
+            if side and r.get("frames_saved") is not None:      # thousands of images: don't walk them
                 files, size = r["frames_saved"] + 2, (r.get("mb_written") or 0) * 1e6
                 dropped = r.get("frames_dropped_queue_full") or 0
-            elif sensor == "rgb" and active:
-                q = rgb_status()
+            elif side and active:
+                q = side.status()
                 files, size, dropped = q.get("saved"), (q.get("mb_written") or 0) * 1e6, q.get("dropped") or 0
             else:
                 files, size = dir_stats(d)
@@ -990,6 +1099,11 @@ code,#sessions td:first-child{font-family:ui-monospace,Menlo,Consolas,monospace;
 .feed-card img,.feed-card canvas{display:block;width:100%;border-radius:6px;background:var(--fill-hover)}
 #feed-evt{aspect-ratio:1;image-rendering:pixelated}
 #feed-rgb{aspect-ratio:4/3}
+#card-thermal{grid-column:1/-1}
+#card-thermal>div{max-width:736px;margin:0 auto}      /* the three pictures and, under each, its camera's name */
+#feed-thermal{background:none!important}
+#cams-thermal{display:grid;grid-auto-flow:column;grid-auto-columns:1fr;gap:8px;margin:.4em 0 0;padding:0;list-style:none;font-size:.85em;text-align:center}
+#cams-thermal strong{display:block;font-weight:600}#cams-thermal .gone{color:#de1a1a;font-weight:600}
 .feed-note{font-size:.85em;color:#4d4d4d;margin:.4em 0 0;min-height:1.3em}
 .st{font-size:.85em;font-weight:600;padding:.2em .6em;border-radius:4px;color:#4d4d4d;background:rgba(77,77,77,.07)}
 .st.running{color:#fff;background:#de1a1a}.st.live{color:#377e22;background:linear-gradient(rgba(55,126,34,.07),rgba(55,126,34,.07)) #fff}   /* tint over white, not over the card, so it stays above 4.5:1 */
@@ -1018,7 +1132,7 @@ th,td{padding:.5em .6em;text-align:left;vertical-align:middle}
 th+th,td+td{border-left:1px solid var(--line)}
 thead th{background:rgba(77,77,77,.06);color:#4d4d4d;font-weight:600;font-size:.86em}
 tbody td{border-top:1px solid var(--line)}
-tbody tr.run td{border-top-color:rgba(77,77,77,.28)}   /* a run = its evt, rgb and sync rows */
+tbody tr.run td{border-top-color:rgba(77,77,77,.28)}   /* a run = its evt, rgb, thermal and sync rows */
 tbody tr:hover td{background:var(--fill)}
 #sessions .num{text-align:right}
 #sessions .rec-name{font-family:"Avenir Next",Avenir,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;font-size:1.1em;font-weight:600}
@@ -1054,6 +1168,7 @@ tbody tr:hover td{background:var(--fill)}
 <div class="control-row">
 <label class="svc-toggle" title="The event camera is always recorded"><input type="checkbox" checked disabled> Event camera</label>
 <label class="svc-toggle" id="rgb-toggle" hidden><input type="checkbox" id="sel-rgb"> RGB camera</label>
+<label class="svc-toggle" id="thermal-toggle" hidden><input type="checkbox" id="sel-thermal"> Thermal cameras</label>
 <button id="btn-start" type="button">Start recording</button>
 <button id="btn-stop" type="button" disabled hidden>Stop recording</button>
 <span id="rec-time" class="muted"></span>
@@ -1070,11 +1185,18 @@ tbody tr:hover td{background:var(--fill)}
 <p class="hint">"Live view pictures per second" (here and under the event camera) only changes what this page shows, not what is saved: a lower number sends less data over Wi-Fi, which helps where the signal is weak.</p>
 <p class="hint">The camera itself always runs at about 30 frames per second; "images saved per second" sets how many of them are saved (1 to 30). Manual exposure fixes the exposure time and the gain: a short time gives less blur while walking, more gain gives a brighter and noisier picture. The exposure time cannot be longer than one camera frame.</p>
 </div>
+<div id="thermal-settings" hidden>
+<h3>Thermal cameras</h3>
+<form id="f-thermal" class="fields" onsubmit="return false"></form>
+<p class="set-row"><button type="button" id="reset-thermal" class="reset">Thermal cameras back to defaults</button> <span id="msg-thermal" class="muted" role="status"></span></p>
+<p class="hint">Each camera saves 4 images per second of 32 &times; 24 temperatures, in the Jetson's files. "Mux ports" are the numbers printed next to the mux sockets the cameras are plugged into, from the left camera to the right one. Temperatures (JSON) are the data for measuring and training; color images (TIFF) only show the picture and cannot be turned back into temperatures.</p>
+<p class="hint">In the live view each camera's colors run from its own coldest point (blue) to its warmest (red), so the same color can mean different temperatures in two pictures. The rotation only turns the live view, not the saved files. The first images of a recording come after about 1.5 seconds, when the cameras have settled.</p>
+</div>
 <h3>Event camera</h3>
 <form id="f-evt" class="fields" onsubmit="return false"></form>
 <p class="set-row"><button type="button" id="reset-evt" class="reset">Event camera back to defaults</button> <span id="msg-evt" class="muted" role="status"></span></p>
 <p class="hint">Biases are the sensor's own tuning numbers (ranges from <span id="limits-from">&hellip;</span>). Raising <code>bias_diff_on</code> or <code>bias_diff_off</code> needs a larger brightness change for an event (fewer events, less noise); raising <code>bias_refr</code> changes how soon a pixel can fire again; <code>bias_hpf</code> and <code>bias_fo</code> filter slow drift and fast noise; <code>bias_diff</code> is the reference level and is normally left alone. Keep one set of biases for a whole study. A region of interest makes the camera report only the events inside (or outside) one window. The data format changes the files: use EVT3 unless the software reading them needs another.</p>
-<p class="hint">The event camera has no frames per second: it reports every brightness change as it happens, up to <span id="erc">&hellip;</span> events per second. After each recording, <code>sync.csv</code> lists for every RGB image the event data recorded at that moment.</p>
+<p class="hint">The event camera has no frames per second: it reports every brightness change as it happens, up to <span id="erc">&hellip;</span> events per second. After each recording, <code>sync.csv</code> lists for every RGB image the event data (and the thermal images) recorded at that moment.</p>
 </details>
 </section>
 
@@ -1092,12 +1214,19 @@ tbody tr:hover td{background:var(--fill)}
 <p id="ph-rgb" class="feed-placeholder">not running</p>
 <p id="note-rgb" class="feed-note"></p>
 </figure>
+<figure class="feed-card" id="card-thermal" hidden>
+<figcaption>Thermal cameras <span id="st-thermal" class="st">&hellip;</span></figcaption>
+<div><canvas id="feed-thermal" role="img" aria-label="thermal cameras live view, from left to right" hidden></canvas>
+<ul id="cams-thermal"></ul></div>
+<p id="ph-thermal" class="feed-placeholder">not running</p>
+<p id="note-thermal" class="feed-note"></p>
+</figure>
 </div>
 </section>
 
 <section>
 <h2>Recordings</h2>
-<p class="intro">Each sensor's data from one Start is stored as its own row (evt-&hellip;, rgb-&hellip;, sync-&hellip;); rows from the same Start share the same time and download together.</p>
+<p class="intro">Each sensor's data from one Start is stored as its own row (evt-&hellip;, rgb-&hellip;, thermal-&hellip;, sync-&hellip;); rows from the same Start share the same time and download together.</p>
 <div class="sessions-bar"><a id="dl-latest" class="dl-latest" href="/download/latest.tar" hidden>&#x2B07;&#xFE0E; Download latest run</a></div>
 <div class="table-wrap">
 <table id="sessions"><thead><tr><th>Recording</th><th>Started</th><th>Finished</th><th class="num">Duration</th><th class="num">Files</th><th class="num">Size</th><th>State</th><th><span hidden>Download</span></th></tr></thead><tbody></tbody></table>
@@ -1167,7 +1296,7 @@ function tune(){let want=0;   // once a second: frames shown per second; delay =
   if(l.length>20)want=Math.max(want,l[Math.floor(l.length*.95)]);}
  if(want){want=Math.min(.5,want+.04);LIVE.delay=want>LIVE.delay?want:LIVE.delay+(want-LIVE.delay)*.1;}}
 function viewNote(name){const v=LIVE.views[name];return OLD||!v.on?'':' · view '+v.fps+'/s, buffer '+Math.round(LIVE.delay*1000)+' ms';}
-mkView('event','feed-evt');mkView('rgb','feed-rgb');setView('event',true);
+mkView('event','feed-evt');mkView('rgb','feed-rgb');mkView('thermal','feed-thermal');setView('event',true);
 if(!OLD){requestAnimationFrame(draw);setInterval(tune,1000);
  document.addEventListener('visibilitychange',()=>{if(document.hidden)for(const v of Object.values(LIVE.views))if(v.ctl)v.ctl.abort();});}   // nobody looking: stop the streams
 function esc(t){return String(t??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
@@ -1180,10 +1309,11 @@ function stat(id,text,cls){const e=$(id);e.textContent=text;e.className='st'+(cl
 async function post(u){try{return await fetch(u,{method:'POST'});}catch(x){return {ok:false,json:async()=>({})};}}
 $('btn-start').onclick=async()=>{$('btn-start').disabled=true;await post('/api/start');await poll();loadRecs();};
 $('btn-stop').onclick=async()=>{$('btn-stop').disabled=true;pill('p-state','Stopping…','warn');await post('/api/stop');await poll();loadRecs();setTimeout(loadRecs,4000);};
-// Camera settings. One entry per setting: g = camera, k = the server's key, l = label, t = kind (num, sel, chk),
+// Camera settings. One entry per setting: g = camera, k = the server's key, l = label, t = kind (num, sel, chk, txt),
 // o = choices [value, text], u = unit, step, mul = shown value x mul is what is sent, show = when it is offered.
 // An entry with h is a sub-heading.
 const AUTO=s=>s.rgb_exposure==='auto',MAN=s=>s.rgb_exposure==='manual',WB=s=>s.rgb_awb==='manual',ROI=s=>s.evt_roi!=='off';
+const CAMS=['rgb','thermal','evt'];
 const FIELDS=[
  {g:'rgb',h:'What is saved'},
  {g:'rgb',k:'rgb_fps',l:'Images saved per second',t:'num',step:1},
@@ -1211,6 +1341,9 @@ const FIELDS=[
  {g:'rgb',k:'rgb_detect_min',l:'Lowest confidence (0.05 to 0.95)',t:'num',step:.05,show:s=>s.rgb_detect!=='off'},
  {g:'rgb',k:'rgb_detect_max',l:'Most objects per image',t:'num',step:1,show:s=>s.rgb_detect!=='off'},
  {g:'rgb',k:'rgb_detect_show',l:'Show detections in the live view',t:'chk',show:s=>s.rgb_detect!=='off'},
+ {g:'thermal',k:'thermal_ports',l:'Mux ports, left to right',t:'txt'},
+ {g:'thermal',k:'thermal_format',l:'What is saved',t:'sel',o:[['json','Temperatures (JSON)'],['tif','Color images only (TIFF)']]},
+ {g:'thermal',k:'thermal_rotate',l:'Live view rotation',t:'sel',o:[['0','0° (as the sensor sends it)'],['90','90°'],['180','180°'],['270','270°']]},
  {g:'evt',h:'Event rate'},
  {g:'evt',k:'evt_erc',l:'Rate cap (million events/s, 0 = none)',t:'num',step:.1,mul:1e6},
  {g:'evt',h:'Biases'},
@@ -1231,20 +1364,21 @@ const FIELDS=[
  {g:'evt',k:'evt_view_rotate',l:'Live view rotation',t:'sel',o:[['0','0°'],['90','90°'],['180','180°'],['270','270°']]},
  {g:'evt',k:'evt_view_fps',l:'Live view pictures per second',t:'num',step:1},
  {g:'evt',k:'evt_view_mirror',l:'Mirror the live view',t:'chk'}];
-for(const g of ['rgb','evt'])$('f-'+g).innerHTML=FIELDS.filter(f=>f.g===g).map(f=>f.h?'<h4>'+esc(f.h)+'</h4>':
+for(const g of CAMS)$('f-'+g).innerHTML=FIELDS.filter(f=>f.g===g).map(f=>f.h?'<h4>'+esc(f.h)+'</h4>':
  f.t==='chk'?'<label class="fld chk" id="w-'+f.k+'"><input type="checkbox" id="s-'+f.k+'"><span>'+esc(f.l)+'</span></label>':
  '<label class="fld" id="w-'+f.k+'"><span>'+esc(f.l)+'</span>'+(f.t==='sel'?'<select id="s-'+f.k+'">'+(f.o||[]).map(o=>'<option value="'+esc(o[0])+'">'+esc(o[1])+'</option>').join('')+'</select>':
+ f.t==='txt'?'<input id="s-'+f.k+'" type="text" autocomplete="off">':
  '<input id="s-'+f.k+'" type="number" inputmode="decimal" step="'+f.step+'">')+'</label>').join('');
 function shown(f,v){return f.t==='chk'?!!v:(f.t==='num'?String(+(v/(f.mul||1)).toFixed(4)):String(v));}
 async function saveSettings(q,g){const r=await post('/api/settings?'+new URLSearchParams(q));let m='Saved. The live view shows it in a few seconds.';
  if(!r.ok){m='Not saved';try{m='Not saved: '+((await r.json()).error||'no connection');}catch(x){}}
  if(g)$('msg-'+g).textContent=m;lastSet='';poll();}
-$('sel-rgb').onchange=()=>saveSettings({record_rgb:$('sel-rgb').checked?1:0});
+for(const g of ['rgb','thermal'])$('sel-'+g).onchange=()=>saveSettings({['record_'+g]:$('sel-'+g).checked?1:0});
 for(const f of FIELDS)if(f.k)$('s-'+f.k).onchange=e=>{const el=e.target;
  saveSettings({[f.k]:f.t==='chk'?(el.checked?1:0):(f.t==='num'?(el.value===''?'':+(el.value*(f.mul||1)).toFixed(6)):el.value)},f.g);};
-for(const g of ['rgb','evt'])$('reset-'+g).onclick=()=>saveSettings({reset:g},g);
-function showSettings(s,spec,lim,rgbOk){const key=JSON.stringify([s,spec,lim,rgbOk,recording]);if(key===lastSet)return;lastSet=key;
- $('sel-rgb').checked=s.record_rgb&&rgbOk;$('sel-rgb').disabled=recording||!rgbOk;let n=0;
+for(const g of CAMS)$('reset-'+g).onclick=()=>saveSettings({reset:g},g);
+function showSettings(s,spec,lim,has){const key=JSON.stringify([s,spec,lim,has,recording]);if(key===lastSet)return;lastSet=key;   // has: which cameras this Pi has
+ for(const g of ['rgb','thermal']){$('sel-'+g).checked=s['record_'+g]&&has[g];$('sel-'+g).disabled=recording||!has[g];}let n=0;
  for(const f of FIELDS){if(!f.k)continue;const el=$('s-'+f.k),w=$('w-'+f.k),sp=Object.assign({},spec[f.k]),on=!f.show||f.show(s);
   if(f.k==='rgb_exposure_ms'&&lim.exposure_ms)[sp.lo,sp.hi]=lim.exposure_ms;      // the camera's own range, once it runs
   if(f.k==='rgb_gain'&&lim.gain)[sp.lo,sp.hi]=lim.gain;
@@ -1253,9 +1387,23 @@ function showSettings(s,spec,lim,rgbOk){const key=JSON.stringify([s,spec,lim,rgb
   if(f.t==='num'&&sp.lo!=null){el.min=sp.lo/(f.mul||1);el.max=sp.hi/(f.mul||1);el.title=(sp.lo/(f.mul||1))+' to '+(sp.hi/(f.mul||1))+', default '+shown(f,sp.default);}
   if(document.activeElement!==el){if(f.t==='chk')el.checked=!!s[f.k];else el.value=shown(f,s[f.k]);}
   el.disabled=recording;w.hidden=!on;const chg=shown(f,s[f.k])!==shown(f,sp.default);w.classList.toggle('chg',chg);
-  if(chg&&on&&(f.g!=='rgb'||rgbOk))n++;}
- for(const g of ['rgb','evt'])$('reset-'+g).disabled=recording;
- $('set-summary').textContent='Show settings ('+(rgbOk?'RGB: '+s.rgb_fps+' images/s at '+s.rgb_size.replace('x',' × ')+' · ':'')+(n?n+(n>1?' settings':' setting')+' changed from default':'all at default')+')';}
+  if(chg&&on&&has[f.g])n++;}
+ for(const g of CAMS)$('reset-'+g).disabled=recording;
+ $('set-summary').textContent='Show settings ('+(has.rgb?'RGB: '+s.rgb_fps+' images/s at '+s.rgb_size.replace('x',' × ')+' · ':'')+(has.thermal?'Thermal: mux ports '+s.thermal_ports.replace(/,/g,', ')+' · ':'')+(n?n+(n>1?' settings':' setting')+' changed from default':'all at default')+')';}
+const placeOf=(i,n)=>n===1?'Camera':n===3?['Left','Centre','Right'][i]:(i===0?'Left':i===n-1?'Right':'Camera '+(i+1));
+function showThermal(t){const q=t.status||{},cams=q.cameras||[],on=t.mode!=='off',gone=cams.filter(c=>c.state==='no camera');
+ $('card-thermal').hidden=$('thermal-toggle').hidden=$('thermal-settings').hidden=!t.available;if(!t.available)return'';
+ LIVE.views.thermal.el.hidden=$('cams-thermal').hidden=!on;$('ph-thermal').hidden=on;setView('thermal',on);
+ stat('st-thermal',t.mode==='recording'?'Recording':(t.mode==='live'?(recording?'Live, not recorded':'Live'):'Off'),t.mode==='recording'?'running':(t.mode==='live'?'live':''));
+ $('cams-thermal').innerHTML=cams.map((c,i)=>'<li><strong>'+placeOf(i,cams.length)+'</strong>'+
+  (c.state==='ok'?c.min_c.toFixed(1)+' to '+c.max_c.toFixed(1)+' °C':'<span'+(c.state==='starting'?'':' class="gone"')+'>'+({'no camera':'no camera on port '+c.port,'no image':'no image',starting:'starting…'}[c.state]||'')+'</span>')+'</li>').join('');
+ $('note-thermal').textContent=!on?'':(t.mode==='recording'?(q.saved??0)+' images · '+(q.format==='tif'?'colors only':'temperatures')+' · '+(q.mb_written??0).toFixed(1)+' MB · dropped '+(q.dropped??0):'32 × 24 each')+(q.fps?' · '+q.fps.toFixed(1)+' images/s per camera':'')+
+  (q.not_plausible?' · '+q.not_plausible+' unreadable images skipped':'')+viewNote('thermal');
+ $('ph-thermal').textContent=t.error||'not running';
+ if(!on)return t.want&&recording?t.error:'';                     // a camera chosen for this recording is not in it: say so at the top
+ if(!gone.length)return t.error||'';
+ const used=cams.map(c=>c.port),other=(q.ports_with_a_camera||[]).filter(p=>!used.includes(p));
+ return 'Thermal: no camera on mux port '+gone.map(c=>c.port).join(', ')+(other.length?' (found one on port '+other.join(', ')+': set "Mux ports" under Show settings)':': check its cable');}
 async function poll(){let s;try{s=await (await fetch('/api/status')).json();}catch(x){pill('p-state','No connection','warn');return;}
  recording=s.mode==='recording';const r=s.rgb,e=s.evt||{},q=r.status||{};
  pill('p-state',recording?('Recording '+fmtS(s.elapsed_s)):(s.mode==='live'?'':'Event camera off'),recording?'rec':(s.mode==='live'?'live':'warn'));
@@ -1267,7 +1415,7 @@ async function poll(){let s;try{s=await (await fetch('/api/status')).json();}cat
  $('btn-start').disabled=recording;$('btn-stop').disabled=!recording;$('btn-start').hidden=recording;$('btn-stop').hidden=!recording;   // one button, in one place
  $('step').textContent=recording?'Recording. Press Stop recording to finish and save it.':'Choose sensors, then press Start recording';
  $('rec-time').textContent=recording?('recording '+s.group):'';
- const errs=[s.error,s.view_error,r.available&&r.mode!=='off'?r.error:''].filter(Boolean);$('banner').hidden=!errs.length;$('banner').textContent=errs.join(' · ');
+ const errs=[s.error,s.view_error,r.available&&r.mode!=='off'?r.error:'',showThermal(s.thermal)].filter(Boolean);$('banner').hidden=!errs.length;$('banner').textContent=errs.join(' · ');
  stat('st-evt',recording?'Recording':(s.mode==='live'?'Live':'Off'),recording?'running':(s.mode==='live'?'live':''));
  $('note-evt').textContent=e.events_per_s!=null?((e.events_per_s/1e6).toFixed(2)+' M events/s'+(recording?(' · '+e.mb_per_s.toFixed(1)+' MB/s · '+e.mb_written.toFixed(0)+' MB · dropped '+(e.dropped+e.queue_full)):(' · '+e.format))+viewNote('event')):'waiting for the camera…';
  $('card-rgb').hidden=$('rgb-toggle').hidden=$('rgb-settings').hidden=!r.available;
@@ -1278,7 +1426,7 @@ async function poll(){let s;try{s=await (await fetch('/api/status')).json();}cat
   $('note-rgb').textContent=(r.mode==='recording'?((q.saved??0)+' images · '+(q.save_fps??'')+'/s · '+(q.mb_written??0).toFixed(0)+' MB · dropped '+(q.dropped??0)+exp):
    (r.mode==='live'?((q.size?q.size[0]+' × '+q.size[1]:'')+exp):''))+(on?viewNote('rgb'):'');
   $('ph-rgb').textContent=r.error||'not running';}
- LIVE.showDet=!!s.settings.rgb_detect_show;showSettings(s.settings,s.spec,q.limits||{},r.available);$('limits-from').textContent=s.limits_from;$('erc').textContent=s.erc>0?(s.erc/1e6)+' million':'an unlimited number of';}
+ LIVE.showDet=!!s.settings.rgb_detect_show;showSettings(s.settings,s.spec,q.limits||{},{rgb:r.available,thermal:s.thermal.available,evt:true});$('limits-from').textContent=s.limits_from;$('erc').textContent=s.erc>0?(s.erc/1e6)+' million':'an unlimited number of';}
 function stateTag(t){t=String(t??'');   // done: green; recording: solid red; stopped early or dropped data: red; sync counts: gray
  const c=t==='done'?'ok':(t==='recording'?'rec':(/stopped|dropped|failed/.test(t)?'warn':''));return '<span class="tag'+(c?' '+c:'')+'">'+esc(t)+'</span>';}
 async function loadRecs(){let r;try{r=await (await fetch('/api/recordings')).json();}catch(x){return;}
@@ -1327,7 +1475,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                     "limits_from": CFG.limits_from,
                                     "rgb": {"available": RGBREC.available(), "want": CFG["record_rgb"], "mode": RGBREC.mode,
                                             "error": RGBREC.error,
-                                            "status": rgb_status() if RGBREC.mode != "off" else {}}})
+                                            "status": RGBREC.status() if RGBREC.mode != "off" else {}},
+                                    "thermal": {"available": THERMREC.available(), "want": CFG["record_thermal"],
+                                                "mode": THERMREC.mode, "error": THERMREC.error,
+                                                "status": THERMREC.status() if THERMREC.mode != "off" else {}}})
         if self.path == "/api/recordings":
             return self._send(200, recordings())
         m = re.fullmatch(r"/logos/([a-z0-9-]+)\.(png|webp)", self.path)
@@ -1337,17 +1488,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._frames(VIEW)
         if self.path == "/frames/rgb":
             return self._frames(RGBVIEW)
+        if self.path == "/frames/thermal":
+            return self._frames(THERMALVIEW)
         if self.path.split("?")[0] == "/stream/event":      # plain MJPEG, for a browser too old for the player
             return self._stream(VIEW)
         if self.path.split("?")[0] == "/stream/rgb":
             return self._stream(RGBVIEW)
+        if self.path.split("?")[0] == "/stream/thermal":
+            return self._stream(THERMALVIEW)
         m = re.fullmatch(r"/api/run/(g[0-9T]+Z?)", self.path)
         if m:                                              # what one recording was made with (its run.json files)
             g = DATA / m.group(1)
             if not g.is_dir():
                 return self._send(404, {"error": "no such recording"})
             out = {"run.json": read_json(g / "run.json")}
-            for sensor in ("evt", "rgb"):
+            for sensor in ("evt", "rgb", "thermal"):
                 d = pisync.sensor_dir(g, sensor)
                 if d is not None:
                     out["%s/run.json" % d.name] = read_json(d / "run.json")
@@ -1384,6 +1539,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 REC.start_live()
             if "rgb" in restart:
                 RGBREC.start_live()
+            if "thermal" in restart:
+                THERMREC.start_live()
             return self._send(200, CFG.get())
         return self._send(404, {"error": "not found"})
 
@@ -1465,19 +1622,24 @@ def main():
     threading.Thread(target=REC.watch, daemon=True).start()
     threading.Thread(target=RGBVIEW.run, daemon=True).start()
     threading.Thread(target=RGBREC.watch, daemon=True).start()
+    threading.Thread(target=THERMALVIEW.run, daemon=True).start()
+    threading.Thread(target=THERMREC.watch, daemon=True).start()
     REC.start_live()
     RGBREC.start_live()
+    THERMREC.start_live()
 
     def shutdown(*_):
         REC.stop_recording(reason="dashboard stopped")
         REC._stop_proc(5)
         RGBREC.stop_all()
+        THERMREC.stop_all()
         os._exit(0)
 
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)
-    print("DalilSENSE dashboard on port %d (data in %s, event camera %s format %s, RGB camera %s)" % (
-        PORT, DATA, EVT_DEV["path"] or "/dev/video0 (default)", CFG["evt_format"], ("%s at %g images/s" % (CFG["rgb_size"], CFG["rgb_fps"])) if RGBREC.available() else "off"), flush=True)
+    print("DalilSENSE dashboard on port %d (data in %s, event camera %s format %s, RGB camera %s, thermal cameras %s)" % (
+        PORT, DATA, EVT_DEV["path"] or "/dev/video0 (default)", CFG["evt_format"], ("%s at %g images/s" % (CFG["rgb_size"], CFG["rgb_fps"])) if RGBREC.available() else "off",
+        ("on mux ports " + CFG["thermal_ports"]) if THERMREC.available() else "off"), flush=True)
     Server(("0.0.0.0", PORT), Handler).serve_forever()
 
 
