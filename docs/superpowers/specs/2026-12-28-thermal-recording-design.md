@@ -11,7 +11,7 @@ should do the same, in the same files, so their tools keep working.
 
 | Wiring | Trade-off | Result |
 |---|---|---|
-| **Mux, as on the Jetson** | Same wiring and driver as the working device; needs the dome head (`thermal_head.py`) | **Chosen by Marco** |
+| **Mux, as on the Jetson** | Same wiring and driver as the working device; needs room for the mux in the head (since 2026-12-28 in `inside_head.py`) | **Chosen by Marco** |
 | One I2C bus per camera | Fits the all-inside head (`inside_head.py`), but untested on the Pi | Rejected |
 | Both, by a setting | Works with either head, more to build and test | Rejected |
 

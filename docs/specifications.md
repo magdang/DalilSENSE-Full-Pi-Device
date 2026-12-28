@@ -7,7 +7,7 @@ The details behind the [README](../README.md). Decisions: [ADR-001, the plan](AD
 
 | | |
 |---|---|
-| Computer | Raspberry Pi 5 with Active Cooler and AI HAT+ 2 (Hailo-10H) on 16 mm spacers; kernel 6.12 (the GenX320 driver needs ≤ 6.12) |
+| Computer | Raspberry Pi 5 with Active Cooler; the AI HAT+ 2 (Hailo-10H, on 16 mm spacers) is not fitted for now; kernel 6.12 (the GenX320 driver needs ≤ 6.12) |
 | Event camera | Prophesee GenX320, 320 × 320 pixels; EVT3 by default (EVT2.1 and EVT2 selectable); on-chip rate cap, six biases, region of interest |
 | RGB camera | Raspberry Pi AI Camera (IMX500): 1–30 images/s saved, evenly spaced (default 4); 507 × 380, 1014 × 760 (default) or 2028 × 1520; JPG or PNG; object detection on the camera's own chip (off by default) |
 | Thermal cameras | 3 × MLX90640 (32 × 24 pixels), 20° apart, behind a TCA9548A mux on I2C 1; 4 images/s each; temperatures as JSON (default) or color TIFF |
@@ -23,7 +23,7 @@ Two versions, each three printed parts: a body, a snap-on middle frame and a sen
 
 | Folder in `hardware/case` | Size | |
 |---|---|---|
-| `Compact Pi5` | 97 × 70.5 mm | The one in use. The thermal head to print is `thermal_head.py`: three cameras and their mux in a dome above the event and RGB cameras. `inside_head.py` has no room for the mux and is not used |
+| `Compact Pi5` | 97 × 70.5 mm | The one in use. The head is `inside_head.py`: all five cameras, the mux and the IMU inside the case's outline; it prints without supports. `thermal_head.py` is an older design, not used |
 | `Case Body Pi5` | 115 × 100 mm | The first, larger case; its scripts import from `Case Body V3` |
 
 ## Files of a recording
@@ -44,7 +44,8 @@ sync-<group>/sync.csv      one row per RGB image: the event buffer and thermal i
 
 ## Not done yet
 
-- Thermal cameras: first check on the Pi ([steps](../tools/mlxget/README.md)); the head is not printed.
+- Thermal cameras: first check on the Pi ([steps](../tools/mlxget/README.md)); the head was printed once, its new version (middle window, mux, IMU) not yet.
+- The IMU (Adafruit 9-DOF) has a place in the head, but the Pi does not record it yet.
 - The 10-minute walking test on the power bank.
 - The flash test for the time offset between RGB and events, and the calibration between the two cameras.
 - The converter from events to JSON/HDF5.

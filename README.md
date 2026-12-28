@@ -71,14 +71,14 @@ sudo systemctl enable --now dalil-dashboard
 | Folder | Contents |
 | --- | --- |
 | [`tools`](tools) | The dashboard and one recorder per camera: [events](tools/evtget/README.md), RGB, [thermal](tools/mlxget/README.md) |
-| [`hardware/case`](hardware/case) | The 3D-printed case; the one in use is `Compact Pi5` |
+| [`hardware/case`](hardware/case) | The 3D-printed case; the one in use is [`Compact Pi5`](<hardware/case/Compact Pi5/README.md>), with a guide to print and change it |
 | [`docs`](docs) | [Specifications, file formats and open work](docs/specifications.md), and the decisions behind them |
 | [`demo-video`](demo-video/README.md) | The video above, as code |
 | `repos`, `third_party` | The Jetson wearable this follows, and the event camera's driver |
 
 ## Credits
 
-Created by Marco Casagrande. Made at CMU-Q.
+Created by the CMU-Q team.
 
 <p>
   <img src="tools/dashboard/logos/impactlab.png" height="44" alt="ImpactLab">&nbsp;&nbsp;&nbsp;

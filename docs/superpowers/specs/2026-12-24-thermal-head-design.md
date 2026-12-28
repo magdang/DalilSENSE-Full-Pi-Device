@@ -97,6 +97,42 @@ and the dome. Of five designs he chose "half and half"; the dome keeps its shape
 The model's checks pass: no collisions (31 parts, the adapter at both ends of its slot included) and all five cameras see freely.
 The "Dimensions" and "Checked" sections above describe the first version where they differ from this table.
 
+## Change 2026-12-28 (last): the all-inside head stays, with room for the mux and the IMU
+
+Marco printed and assembled the all-inside head (`inside_head.py`) and keeps it: everything fits but the middle thermal window and
+the mux. The next section (dome head) no longer holds. The photos corrected three assumptions: the thermal boards are screwed on from
+**inside**, their lenses through the windows; the mux uses the four sockets of one long edge; the AI HAT+ 2 is not fitted for now.
+
+| Problem | Cause, measured in the model | Change |
+|---|---|---|
+| Middle window came out as threads | its flat floor started over air: 326 mm² that rest on nothing; 1.2 mm thick | printed as bridges: two bars from side to side (19.6 mm), then a square, then the round lens hole; 2.0 mm thick, thicker towards the outside. The back stays flat and in place, for the board. No slots in this window any more |
+| Mux does not fit in the hole | hole 54.4 × 34.1 mm, board 54.6 × 35.6 mm, and no room for the plugs | hole 55.5 × 36.5 mm; gaps in the wall for four plugs and one "Main" plug; the board lies in the hole, parts to the front, and goes in from the back with its plugs on. Four corner rests, four M3 × 6 self-tapping screws |
+| IMU has no place (new) | | Adafruit 9-DOF (38.10 × 22.86 mm, holes 33.02 × 17.78, from Adafruit's board file) in the plate behind the event camera, parts to the front, pins to the back. Four M2.5 × 6 self-tapping screws |
+
+Marco asked for four screws in the IMU and at least two in the mux. The frame ring covers most of these holes, so both boards lie 2.2 and
+2.6 mm deep and the screw heads stay inside the head (M2.5 heads at most 2.0 mm high, M3 heads at most 2.4). The IMU's holes lie between
+the four posts on the event camera's back; the low end of that camera's slot moved from 22.0 to 22.4 mm for them.
+
+**Moved:** the RGB camera, 3.5 mm down (room for the mux's plugs). It is now 40.1 mm below the event lens, 36.6 before. Nothing else
+moved: case, frame, corner holes, event camera, adapter, side windows.
+
+**Directions of the IMU** as mounted: its X axis (long side) points down when worn, its Y axis towards the event camera's side, Z forward.
+
+**Mux:** sockets 0..3 towards the RGB camera, three for the thermal cameras and one for the IMU. The Pi's cable goes into the "Main" socket
+on the event camera's side, the one beside socket 3; both "Main" sockets are the same bus.
+
+**Print:** flat back on the bed, 0.2 mm layers, supports off. `print_check.py` looks at every layer for plastic that neither rests on the one
+below nor is a straight bridge of at most 22 mm; on the head as it was printed it finds the middle window and nothing else.
+
+Checked in the model: no collisions with the case, the frame, the Pi or each other, at both ends of the event camera's slot; both boards slide
+in straight; all five cameras see freely; thermal cameras see 99.0 % of the RGB picture at 1 m, 100 % from 2 m. Not printed yet.
+**With the AI HAT+ 2** the IMU's straight jumper plug would hit it (19 mm behind the head): it would need its wires soldered or an angled plug.
+Measured in the photos: the mux's plugs end 2.0 to 2.5 mm beyond the board (the gaps allow 5.8). Tried in the model: walls printed up to
+0.4 mm too thick, and thermal board screws up to 14 mm long, still leave the boards free. The IMU in the photos matches Adafruit's
+drawing; its jumper housing is at most 14 mm tall and leaves the first pin (VIN) free. With 5 mm for the wires, 17.5 mm stay free
+towards the Pi. Assumed: mux sockets 3 mm high. Not modelled: how stiff the cables are. **Print the fit test first**: the lowest 8 mm round both
+boards with the two upper corner ears, so it also goes on the real case.
+
 ## Decision 2026-12-28: the head with the mux
 
 Marco chose the mux for the thermal cameras, wired as on the Jetson. So the head to print is `thermal_head.py` (dome on top, mux

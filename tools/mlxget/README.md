@@ -29,8 +29,9 @@ Power off first. One cable from the Pi to the mux's main socket, one from a numb
 | SCL | yellow | pin 5 (GPIO 3) |
 
 With the AI HAT+ 2 fitted, use the same pins on top of the HAT. The mux must be at `0x70` (no address jumper changed); every
-camera is at `0x33`. The head for this is `hardware/case/Compact Pi5/thermal_head.py` (mux inside the dome). Its dome has room
-for plugs on **one long edge** of the mux, so take three sockets of that edge and set their numbers on the page.
+camera is at `0x33`. In the head (`hardware/case/Compact Pi5/inside_head.py`) the
+mux has room for plugs on **one long edge**: sockets 0 to 3, three for the thermal cameras and one for the IMU. So the ports are
+not the default 2, 5, 4: set yours on the page, for example `0,1,2`.
 
 ## Check on the Pi (about 10 minutes)
 
