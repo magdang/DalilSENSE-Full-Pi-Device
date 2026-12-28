@@ -49,6 +49,11 @@ if out:
 ''' % sys.executable
 
 
+def heed_ctrl_c():
+    """A shell starts background commands deaf to SIGINT, and children inherit it: then every early stop would wait 10 s."""
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+
+
 class Dash:
     def __init__(self, name, **env):
         self.dir = Path(TMP.name) / name
@@ -61,7 +66,7 @@ class Dash:
             self.port = s.getsockname()[1]
         self.data, self.during = self.dir / "data", {}
         d = lambda f: str(self.dir / f)
-        self.p = subprocess.Popen([sys.executable, str(HERE / "dashboard.py")], stdout=open(d("log"), "w"), stderr=subprocess.STDOUT, env=dict(
+        self.p = subprocess.Popen([sys.executable, str(HERE / "dashboard.py")], stdout=open(d("log"), "w"), stderr=subprocess.STDOUT, preexec_fn=heed_ctrl_c, env=dict(
             os.environ, **dict(dict(DALIL_PORT=str(self.port), DALIL_DATA=str(self.data), DALIL_EVTGET=str(fake), DALIL_SETUP="/none", DALIL_EVT_DEVICE="none",
                                     DALIL_EVT_VIEW=d("evt.bin"), DALIL_STATUS=d("evt.json"), DALIL_SETTINGS=d("settings.json"), DALIL_RGB_ARGS="--fake",
                                     DALIL_RGBGET=str(HERE.parent / "rgbget/rgbget_pi.py"), DALIL_RGB_PREVIEW=d("rgb.jpg"), DALIL_RGB_STATUS=d("rgb.json"),
@@ -280,7 +285,7 @@ class Shutdown(unittest.TestCase):
         tmp.mkdir()
         env = dict(os.environ, DALIL_RGB_ARGS="--fake", DALIL_MLXGET=str(MLXGET / "mlxget_sim"), DALIL_SETTINGS=str(tmp / "s.json"),
                    **{"DALIL_" + k: str(tmp / k) for k in ("STATUS", "RGB_STATUS", "RGB_PREVIEW", "THERMAL_STATUS", "THERMAL_VIEW")})
-        r = subprocess.run([sys.executable, "-c", code], cwd=HERE, env=env, capture_output=True, text=True, timeout=40)
+        r = subprocess.run([sys.executable, "-c", code], cwd=HERE, env=env, preexec_fn=heed_ctrl_c, capture_output=True, text=True, timeout=40)
         self.assertEqual(r.stdout.strip(), "started again: []", r.stderr)
 
 
