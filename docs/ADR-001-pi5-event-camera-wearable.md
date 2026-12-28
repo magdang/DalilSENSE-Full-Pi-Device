@@ -473,5 +473,5 @@ Main risk: the dashboard's code assumes the Jetson's sensors in several places (
 1. **Rawan and Jana's format:** is their "raw data" the thermal per-frame JSON (`data_capture_*.json`)? Which fields do their loaders need?
 2. **Window per RGB image:** the time between two RGB images (250 ms at 4/s), or a fixed window (e.g. 50 ms) before each image?
 3. **Which RGB camera** goes on the Pi (the Jetson's IMX219 module, or a Camera Module 3), and is a 22-pin cable available?
-4. **Thermal:** needed on the Pi later?
+4. **Thermal:** needed on the Pi later? **Yes (2026-12-28):** three MLX90640 behind a mux, as on the Jetson; see `docs/superpowers/specs/2026-12-28-thermal-recording-design.md`.
 5. **Camera head:** where on the body should the cameras look (straight ahead, slightly down)? Is the Jetson's view direction the reference? (IMU and Bluetooth phone-group sync: decided not needed for now.)
