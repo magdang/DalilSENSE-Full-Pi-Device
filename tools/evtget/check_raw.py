@@ -19,15 +19,29 @@ W = H = 320
 U64 = np.uint64
 
 
-def read_raw(folder):
+def read_raw(folder, run=None, explicit_format=None):
     data = (folder / "events.raw").read_bytes()
-    fmt = "EVT21"
-    end = data.find(b"% end\n")
-    hdr = data[: end + 6] if data.startswith(b"%") and end >= 0 else b""
-    for line in hdr.decode(errors="replace").splitlines():
-        if line.startswith("% format "):
-            fmt = line[len("% format "):].split(";")[0].strip()
-    return fmt, data[len(hdr):]
+    run = run or {}
+    fmt = None
+    version = None
+    offset = 0
+    if run.get("raw_header_bytes") != 0 and data.startswith(b"% "):
+        while True:
+            end = data.find(b"\n", offset)
+            if end < 0 or not data.startswith(b"% ", offset):
+                raise ValueError("incomplete RAW header (missing % end)")
+            line = data[offset:end].rstrip(b"\r")
+            offset = end + 1
+            if line == b"% end":
+                break
+            if line.startswith(b"% format "):
+                fmt = line[len(b"% format "):].split(b";", 1)[0].decode(errors="replace").strip()
+            elif line.startswith(b"% evt "):
+                version = line[len(b"% evt "):].strip()
+    fmt = explicit_format or fmt or {b"2.0": "EVT2", b"2.1": "EVT21", b"3.0": "EVT3"}.get(version) or run.get("format")
+    if not isinstance(fmt, str) or not fmt:
+        raise ValueError("RAW format is unknown; use --format evt21 or --format evt3")
+    return fmt.upper(), data[offset:]
 
 
 def decode_evt21(payload):
@@ -39,8 +53,9 @@ def decode_evt21(payload):
     cd_pos = np.flatnonzero((t == U64(0)) | (t == U64(1)))
     cd = w[cd_pos]
     k = np.searchsorted(th_pos, cd_pos, "right") - 1
-    base_t = np.where(k >= 0, th_val[np.maximum(k, 0)], 0)
-    ts = base_t + ((cd >> U64(54)) & U64(0x3F)).astype(np.int64)
+    ts = np.full(len(cd), -1, dtype=np.int64)
+    known = k >= 0
+    ts[known] = th_val[k[known]] + ((cd[known] >> U64(54)) & U64(0x3F)).astype(np.int64)
     pol = (cd >> U64(60)).astype(np.int8)
     x0 = ((cd >> U64(43)) & U64(0x7FF)).astype(np.int32)
     y = ((cd >> U64(32)) & U64(0x7FF)).astype(np.int32)
@@ -58,6 +73,8 @@ def decode_evt3(payload):
     def ffill(sel, vals):
         """Value of the last `sel` word at or before each position (-1 if none)."""
         p = np.flatnonzero(sel)
+        if not p.size:
+            return np.full(len(pos), -1, dtype=np.int64)
         k = np.searchsorted(p, pos, "right") - 1
         return np.where(k >= 0, vals[np.maximum(k, 0)], -1)
 
@@ -101,19 +118,28 @@ def decode_evt3(payload):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("folder", type=pathlib.Path)
+    ap.add_argument("--format", type=str.lower, choices=("evt21", "evt3"), help="event format for a headerless file")
     ap.add_argument("--png", type=pathlib.Path, help="write an image of 50 ms of events from the middle")
     a = ap.parse_args()
-    fmt, payload = read_raw(a.folder)
-    dec = {"EVT21": decode_evt21, "EVT3": decode_evt3}.get(fmt)
-    if not dec:
-        sys.exit("format %s not supported by this checker" % fmt)
-    x, y, p, t = dec(payload)
-    inside = (x >= 0) & (x < W) & (y >= 0) & (y < H)
     run = {}
     try:
-        run = json.loads((a.folder / "run.json").read_text())
+        metadata = json.loads((a.folder / "run.json").read_text())
+        if isinstance(metadata, dict):
+            run = metadata
     except (OSError, ValueError):
         pass
+    try:
+        fmt, payload = read_raw(a.folder, run, a.format)
+    except (OSError, ValueError) as err:
+        sys.exit(f"error: {err}")
+    decoder = {"EVT21": (decode_evt21, 8), "EVT3": (decode_evt3, 2)}.get(fmt)
+    if not decoder:
+        sys.exit("format %s not supported by this checker" % fmt)
+    dec, word_size = decoder
+    if len(payload) % word_size:
+        print(f"warning: ignoring {len(payload) % word_size} trailing byte(s) of an incomplete {fmt} word", file=sys.stderr)
+    x, y, p, t = dec(payload)
+    inside = (x >= 0) & (x < W) & (y >= 0) & (y < H)
     tv = t[t >= 0]
     span = (tv.max() - tv.min()) / 1e6 if tv.size else 0
     print("format          %s" % fmt)
