@@ -38,19 +38,15 @@ After recording RGB, `sync.csv` lists the nearest saved event buffer and thermal
 
 Use Raspberry Pi OS on a Pi 5. The supplied service uses an account named `pi` with `/home/pi` as its home. Run the shell steps while logged in as that user. This procedure still needs a clean-image test on a physical Pi.
 
-**1. Check out the release and stage the tools.**
+**1. Stage the tools from the exact release.**
 
-Obtain the DalilSENSE release tag or commit from the release handoff and enter it when prompted. The repository checkout supplies the Prophesee pin.
+Use the [deployment bundle](docs/pi-deployment.md) and start in its verified, extracted directory. Alternatively, check out the release tag or commit from the handoff in a Git checkout and start there. Do not copy the tools over an existing installation.
 
 ```sh
-sudo apt update
-sudo apt install git build-essential python3-numpy python3-pil
-cd /home/pi &&
-git clone https://github.com/cmu-impactlab/DalilSENSE-Full-Pi-Device.git &&
-cd DalilSENSE-Full-Pi-Device &&
-read -r RELEASE_REF &&
-test -n "$RELEASE_REF" &&
-git switch --detach "$RELEASE_REF" &&
+RELEASE_DIR=$PWD
+test ! -e /home/pi/tools && test ! -L /home/pi/tools &&
+sudo apt update &&
+sudo apt install build-essential python3-numpy python3-pil &&
 cp -r tools /home/pi/ &&
 sudo usermod -aG video,i2c pi
 ```
@@ -71,19 +67,25 @@ uname -r
 apt-cache policy "linux-headers-$(uname -r)"
 ```
 
-For a running `6.12.*` kernel with a matching APT candidate, run:
+For a Git checkout with no bundled driver tree, initialize and prepare the pinned sources once from the release directory:
+
+```sh
+cd "$RELEASE_DIR" &&
+git submodule update --init --checkout third_party/rpi-sensor-drivers &&
+cd third_party/rpi-sensor-drivers &&
+make prepare
+```
+
+From either distribution, for a running `6.12.*` kernel with matching headers, build and install:
 
 ```sh
 sudo apt install "linux-headers-$(uname -r)" device-tree-compiler v4l-utils &&
 test -r "/lib/modules/$(uname -r)/build/Makefile" &&
-cd /home/pi/DalilSENSE-Full-Pi-Device &&
-git submodule update --init --checkout third_party/rpi-sensor-drivers &&
-cd third_party/rpi-sensor-drivers &&
-test "$(git rev-parse HEAD)" = 8f1293c156c67c601c3a73cfb082449c7843369f &&
-make prepare &&
+cd "$RELEASE_DIR/third_party/rpi-sensor-drivers" &&
+test -d drivers &&
 make all &&
 sudo make install DTB_OUTPUT=/boot/firmware/overlays &&
-install -m 0755 rp5_setup_v4l.sh /home/pi/tools/event-camera/ &&
+install -m 0755 rp5_setup_v4l.sh /home/pi/tools/event-camera/rp5_setup_v4l.sh &&
 make -C /home/pi/tools/evtget
 ```
 
@@ -102,15 +104,18 @@ If the older `genx320-live.service` is installed, run `sudo systemctl disable --
 **4. Run preflight as `pi` with the dashboard stopped.**
 
 - **GenX320:** Run `/home/pi/tools/event-camera/rp5_setup_v4l.sh` and resolve any routing errors. Use the reported capture node for the following check. Confirm `GREY` and move a hand in view during capture. Check for data rows in `frames.csv` and payload in `events.raw`. The dashboard reruns routing at startup.
-- **AI Camera:** Run `rpicam-hello --list-cameras` and confirm that it lists `imx500`. The dashboard runs `/home/pi/tools/rgbget/rgbget_pi.py`.
+- **AI Camera:** Run `rpicam-hello --list-cameras` and confirm that it lists `imx500`. Then run `rpicam-hello -n -t 5000` with the dashboard stopped. Allow the first firmware load to finish before using the dashboard.
 - **Thermal:** Check that `/dev/i2c-1` is accessible and run `/home/pi/tools/mlxget/mlxget_pi --probe`. Confirm every fitted camera is found. The mux address is `0x70`, and each camera is at `0x33` on its own channel.
 
 ```sh
-read -r EVENT_NODE   # enter the GenX320 capture node reported by the setup script
+EVENT_NODE=/dev/videoN   # replace with the GenX320 capture node reported by the setup script
 v4l2-ctl -d "$EVENT_NODE" --get-fmt-video
-CHECK_DIR=$(mktemp -d) &&
-/home/pi/tools/evtget/evtget -d "$EVENT_NODE" --set-format evt3 -o "$CHECK_DIR" -s 3 &&
-ls -l "$CHECK_DIR" && head "$CHECK_DIR/frames.csv"
+(
+    CHECK_DIR=$(mktemp -d) &&
+    trap 'rm -r -- "$CHECK_DIR"' EXIT &&
+    /home/pi/tools/evtget/evtget -d "$EVENT_NODE" --set-format evt3 -o "$CHECK_DIR" -s 3 &&
+    ls -l "$CHECK_DIR" && head "$CHECK_DIR/frames.csv"
+)
 ```
 
 **5. Configure and start the dashboard.**

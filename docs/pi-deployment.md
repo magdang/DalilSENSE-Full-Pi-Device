@@ -1,0 +1,37 @@
+# Deploy a DalilSENSE release
+
+Use the release TAR from the handoff. It contains the recorder and dashboard source, both pinned Prophesee source trees, and a manifest with their revisions. Deployment does not require GitHub access. The Pi still needs its normal package repositories for OS dependencies.
+
+## 1. Prepare the Pi
+
+Start with [Raspberry Pi OS Lite (64-bit), Bookworm, 2026-12-28](https://downloads.raspberrypi.com/raspios_oldstable_lite_arm64/images/raspios_oldstable_lite_arm64-2026-12-28/). The published image lists kernel and headers for `6.12.119+rpt-rpi-2712`; the bundled GenX320 driver cross-built against those headers. A physical Pi 5 reboot and capture check are still part of deployment.
+
+Configure a user named `pi` and the intended private network when preparing the boot media. Fit the cameras with the Pi powered off. Boot the Pi, sign in as `pi`, and transfer the release TAR to `/home/pi`. Use the Pi's IP address if its `.local` name is unavailable.
+
+## 2. Install the staged release
+
+Extract the TAR and change into the `dalilsense-pi-…` directory it creates. Verify its manifest before copying or building anything:
+
+```sh
+sha256sum -c SHA256SUMS
+cat RELEASE.txt
+uname -r
+```
+
+From that directory, follow [Set up a new Pi](../README.md#quick-start). The `drivers/` source is already present in the extracted bundle; no `git submodule update` or `make prepare` is needed. Record the actual event CSI connector and thermal mux ports. Retain the release TAR and `RELEASE.txt` with the bench results.
+
+This procedure targets a fresh image. If `/home/pi/tools` already exists, stop the dashboard, back up that tree and the service configuration, then stage the new tools separately before switching. Leave `/home/pi/data` and `/home/pi/.config/dalil` in place.
+
+## 3. Sign off before the field run
+
+After reboot and the per-camera checks, record at least 10 seconds with every fitted sensor selected. Move a high-contrast target in front of the GenX320 while recording. Download the TAR and run the capture check on the Pi or another machine with Python 3. List only the sensors that were supposed to record:
+
+```sh
+python3 tools/deploy/verify_capture.py /path/to/recording.tar --sensors evt rgb thermal
+```
+
+The check reports missing or failed streams, invalid RAW ranges, missing RGB or thermal frames, and inconsistent RGB sync. Use the [physical acceptance checklist](release-readiness-review.md#physical-acceptance-before-calling-it-install-ready) for the sustained recording, shutdown, Safari, cross-sensor timing, and case fit checks.
+
+## Build another handoff
+
+Commit the intended release first, then run `sh tools/deploy/build_bundle.sh /path/to/existing/output-directory` from the repository. The packager reads committed `HEAD` and downloads the two pinned upstream revisions; uncommitted files and recordings are excluded.
