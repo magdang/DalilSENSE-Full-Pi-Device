@@ -1810,7 +1810,7 @@ summary { min-height: var(--tap); padding: .65rem 0; cursor: pointer; }
 <script>
 const $=id=>document.getElementById(id);
 let recording=false,starting=false,finalizing=false,online=false,lastSet='',savingSelection=false,action='',actionError='';
-let settingsTail=Promise.resolve(true),settingCount=0,settingFailed=false,pollRequest=null;
+let settingsTail=Promise.resolve(true),settingCount=0,settingFailed=false,pollRequest=null,pollVersion=0;
 // Live views. Every frame comes with the time the camera took it (the Pi's clock). Frames wait a moment
 // (LIVE.delay) and are drawn on a steady clock, so uneven arrival over Wi-Fi does not show; both views use
 // the same clock, so they stay in step. LIVE.base = smallest (arrival time - camera time) seen = the fastest trip.
@@ -1883,7 +1883,7 @@ function previewRates(){return Object.values(LIVE.views).filter(v=>v.on&&v.fps).
 mkView('event','feed-evt');mkView('rgb','feed-rgb');mkView('thermal','feed-thermal');
 if(!OLD){requestAnimationFrame(draw);setInterval(tune,1000);}
 else $('detect-hint').append(' This browser uses the MJPEG fallback. Live boxes are unavailable; saved detections and annotations are unaffected.');
-document.addEventListener('visibilitychange',()=>{Object.values(LIVE.views).forEach(refreshView);if(!document.hidden)poll();});
+document.addEventListener('visibilitychange',()=>{Object.values(LIVE.views).forEach(refreshView);if(!document.hidden)poll(true);});
 function esc(t){return String(t??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
 function fmtS(s){if(s==null)return'';s=Math.round(s);const h=Math.floor(s/3600),m=Math.floor(s%3600/60);
  return (h?h+':'+String(m).padStart(2,'0'):m)+':'+String(s%60).padStart(2,'0');}
@@ -1905,7 +1905,7 @@ function queueSetting(save){
  settingCount++;
  settingsTail=settingsTail.then(async()=>{
   try{const r=await save();if(!r.ok)settingFailed=true;return r;}
-  finally{settingCount--;lastSet='';if(!action)poll();}
+  finally{settingCount--;lastSet='';if(!action)poll(true);}
  });
  return settingsTail;
 }
@@ -1934,7 +1934,7 @@ async function changeRecording(next){
   const r=await post('/api/'+next,90000);
   if(!r.ok||r.data.error)actionError=r.data.error||'Could not '+next+' recording.';
  }
- action='';await poll();await poll();loadRecs();
+ action='';await poll(true);loadRecs();
  if(focused&&(document.activeElement===document.body||document.activeElement===button)){
   const available=$('btn-'+(recording?'stop':'start'));if(!available.disabled)available.focus();}
 }
@@ -2054,12 +2054,16 @@ function feedState(id,name,mode,failed=false){
   mode==='live'?(recording?'Live, not recorded':'Live'):'Off';
  stat('st-'+id,text,text==='Recording'?'running':text.startsWith('Live')?'live':'');
 }
-function poll(){
- if(!pollRequest)pollRequest=readStatus().finally(()=>{pollRequest=null;});
+function poll(fresh=false){
+ if(fresh||!pollRequest){
+  const version=++pollVersion;
+  pollRequest=readStatus(version).finally(()=>{if(version===pollVersion)pollRequest=null;});
+ }
  return pollRequest;
 }
-async function readStatus(){
+async function readStatus(version){
  const reply=await request('/api/status'),s=reply.data;
+ if(version!==pollVersion)return;
  if(!reply.ok||!s?.settings||!s.rgb||!s.thermal){
   online=false;updateControls();pill('p-state','No connection · retrying…','warn');
   for(const [id,name] of [['evt','event'],['rgb','rgb'],['thermal','thermal']]){
@@ -2202,7 +2206,7 @@ $('sessions').addEventListener('click',async e=>{
  loadRecs();
 });
 setInterval(poll,1000);setInterval(loadRecs,10000);
-window.addEventListener('online',poll);
+window.addEventListener('online',()=>poll(true));
 updateControls();poll();loadRecs();
 </script></body></html>"""
 
