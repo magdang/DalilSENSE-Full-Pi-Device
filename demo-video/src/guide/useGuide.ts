@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
-import { continueRender, delayRender, staticFile } from "remotion";
+import { cancelRender, continueRender, delayRender } from "remotion";
 import * as THREE from "three";
-import { STLLoader } from "three/examples/jsm/loaders/STLLoader.js";
+import { isModelVector, isModelVectorMap, loadModelAsset, loadModelGeometry } from "../three/useDevice";
 
 // Parts from scripts/export_guide_models.py. Case coordinates (mm, -Y up) -> three: X = x, Y = -y, Z = -z, centred.
 
@@ -18,12 +18,19 @@ export type Guide = { parts: GuidePart[]; normals: Record<string, THREE.Vector3>
 let cache: Promise<Guide> | null = null;
 
 async function load(): Promise<Guide> {
-  const man: Manifest = await (await fetch(staticFile("guide/manifest.json"))).json();
-  const loader = new STLLoader();
+  const man = await loadModelAsset("guide/manifest.json", async (response) => {
+    const manifest: Manifest = await response.json();
+    if (!Array.isArray(manifest?.parts) || !manifest.parts.length ||
+        !isModelVector(manifest.centre) || !isModelVectorMap(manifest.normals) || !isModelVectorMap(manifest.anchors) ||
+        manifest.parts.some((part) => !part?.file || typeof part.file !== "string")) {
+      throw new Error("Invalid guide model manifest");
+    }
+    return manifest;
+  });
   const c = new THREE.Vector3(man.centre[0], -man.centre[1], -man.centre[2]);
   const parts = await Promise.all(
     man.parts.map(async (p) => {
-      const geometry = loader.parse(await (await fetch(staticFile(`guide/${p.file}`))).arrayBuffer());
+      const geometry = await loadModelGeometry(`guide/${p.file}`);
       geometry.applyMatrix4(new THREE.Matrix4().makeRotationX(Math.PI)).translate(-c.x, -c.y, -c.z);
       geometry.computeVertexNormals();
       return { id: p.id, color: p.color, geometry, edges: new THREE.EdgesGeometry(geometry, 28) };
@@ -45,8 +52,8 @@ export const useGuide = (): Guide | null => {
         continueRender(handle);
       })
       .catch((e) => {
-        console.error(e);
         cache = null;
+        cancelRender(e);
       });
   }, [handle]);
   return guide;

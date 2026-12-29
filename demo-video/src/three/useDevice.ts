@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { continueRender, delayRender, staticFile } from "remotion";
+import { cancelRender, continueRender, delayRender, staticFile } from "remotion";
 import * as THREE from "three";
 import { STLLoader } from "three/examples/jsm/loaders/STLLoader.js";
 
@@ -19,18 +19,50 @@ type Manifest = {
 const PRINTED: Group[] = ["body", "frame", "head"];
 let cache: Promise<Device> | null = null;
 
+export const isModelVector = (value: unknown): boolean =>
+  Array.isArray(value) && value.length === 3 && value.every(Number.isFinite);
+
+export const isModelVectorMap = (value: unknown): boolean =>
+  value !== null && typeof value === "object" && !Array.isArray(value) &&
+  Object.values(value).every(isModelVector);
+
+export async function loadModelAsset<T>(path: string, read: (response: Response) => Promise<T>): Promise<T> {
+  try {
+    const response = await fetch(staticFile(path));
+    if (!response.ok) throw new Error(`HTTP ${response.status} ${response.statusText}`);
+    return await read(response);
+  } catch (error) {
+    throw new Error(`Failed to load ${path}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+  }
+}
+
+export const loadModelGeometry = (path: string) =>
+  loadModelAsset(path, async (response) => {
+    const geometry = new STLLoader().parse(await response.arrayBuffer());
+    const positions = geometry.getAttribute("position");
+    if (!positions?.count || positions.count % 3 !== 0 || !positions.array.every(Number.isFinite)) {
+      throw new Error("Invalid STL triangle data");
+    }
+    return geometry;
+  });
+
 const toThree = (g: THREE.BufferGeometry) => {
   g.applyMatrix4(new THREE.Matrix4().makeRotationX(Math.PI));
   return g;
 };
 
 async function load(): Promise<Device> {
-  const man: Manifest = await (await fetch(staticFile("models/manifest.json"))).json();
-  const loader = new STLLoader();
+  const man = await loadModelAsset("models/manifest.json", async (response) => {
+    const manifest: Manifest = await response.json();
+    if (!Array.isArray(manifest?.parts) || !manifest.parts.length || !isModelVectorMap(manifest.lens) ||
+        manifest.parts.some((part) => !part?.file || typeof part.file !== "string")) {
+      throw new Error("Invalid device model manifest");
+    }
+    return manifest;
+  });
   const parts: Part[] = await Promise.all(
     man.parts.map(async (p) => {
-      const buf = await (await fetch(staticFile(`models/${p.file}`))).arrayBuffer();
-      const geometry = toThree(loader.parse(buf));
+      const geometry = toThree(await loadModelGeometry(`models/${p.file}`));
       const printed = PRINTED.includes(p.group);
       return { group: p.group, color: p.color, geometry, printed };
     }),
@@ -64,8 +96,8 @@ export const useDevice = (): Device | null => {
         continueRender(handle);
       })
       .catch((e) => {
-        console.error(e);
         cache = null;
+        cancelRender(e);
       });
   }, [handle]);
   return device;
