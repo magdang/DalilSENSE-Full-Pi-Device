@@ -75,6 +75,28 @@ int main(void) {
         CHECK(s.events == 4, "evt3 events %llu, want 4", (unsigned long long)s.events);
         CHECK(s.last_time_us == 3 * 4096 + 7, "evt3 time %lld, want %d", (long long)s.last_time_us, 3 * 4096 + 7);
     }
+    /* Split on whole words, including between TIME_HIGH and TIME_LOW on either side of the wrap. */
+    {
+        uint8_t stream[12];
+        const uint16_t words[] = {0x8FFF, 0x6FFE, 0x2001, 0x8000, 0x6002, 0x2002};
+        for (size_t i = 0; i < sizeof words / sizeof *words; i++) put16(stream + i * 2, words[i]);
+        const int64_t wrap = 1LL << 24;
+        evt_clock_t clock = {.high = -1, .last = -1};
+        evt_scan_t s;
+        evt_scan_stream(EVT_FMT_EVT3, &clock, stream, 2, &s);
+        CHECK(s.time_words == 0 && s.last_time_us == -1, "evt3 split: TIME_HIGH alone supplied a timestamp");
+        evt_scan_stream(EVT_FMT_EVT3, &clock, stream + 2, 4, &s);
+        CHECK(s.events == 1 && s.time_words == 1 && s.first_time_us == wrap - 2 && s.last_time_us == wrap - 2,
+              "evt3 split: TIME_LOW lost the previous buffer's TIME_HIGH");
+        evt_scan_stream(EVT_FMT_EVT3, &clock, stream + 6, 2, &s);
+        CHECK(s.time_words == 0 && s.last_time_us == wrap - 2, "evt3 wrap: last complete timestamp lost");
+        evt_scan_stream(EVT_FMT_EVT3, &clock, stream + 8, 4, &s);
+        CHECK(s.events == 1 && s.time_words == 1 && s.first_time_us == wrap + 2 && s.last_time_us == wrap + 2,
+              "evt3 split: timestamp did not unwrap across buffers");
+        evt_scan_stream(EVT_FMT_EVT3, &clock, stream + 10, 2, &s);
+        CHECK(s.events == 1 && s.time_words == 0 && s.last_time_us == wrap + 2,
+              "evt3 split: event-only buffer lost the previous timestamp");
+    }
     /* live picture, EVT3: the same frame gives 4 dots; the row and the vector carry over to the next buffer */
     {
         static uint8_t pix[320 * 320];

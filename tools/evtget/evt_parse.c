@@ -91,7 +91,12 @@ static void note_time(evt_scan_t *o, int64_t t) {
     o->time_words++;
 }
 
-void evt_scan(evt_format_t f, const uint8_t *buf, size_t len, evt_scan_t *o) {
+static void scan_high(evt_clock_t *clock, int64_t high, int64_t range) {
+    if (clock->high >= 0 && high < clock->high - range / 2) clock->wrap += range;
+    clock->high = high;
+}
+
+void evt_scan_stream(evt_format_t f, evt_clock_t *clock, const uint8_t *buf, size_t len, evt_scan_t *o) {
     memset(o, 0, sizeof(*o));
     o->first_time_us = o->last_time_us = -1;
     size_t ws = evt_word_size(f);
@@ -102,17 +107,22 @@ void evt_scan(evt_format_t f, const uint8_t *buf, size_t len, evt_scan_t *o) {
             uint64_t w = rd64(buf + i * 8);
             unsigned type = (unsigned)(w >> 60);
             if (type == 0 || type == 1) o->events += (uint64_t)popcount32((uint32_t)w);
-            else if (type == 8) note_time(o, (int64_t)((w >> 32) & 0x0FFFFFFFULL) << 6);
+            else if (type == 8) {
+                scan_high(clock, (int64_t)((w >> 32) & 0x0FFFFFFFULL) << 6, 1LL << 34);
+                note_time(o, clock->high + clock->wrap);
+            }
         }
     } else if (f == EVT_FMT_EVT2) {
         for (size_t i = 0; i < n; i++) {
             uint32_t w = rd32(buf + i * 4);
             unsigned type = w >> 28;
             if (type == 0 || type == 1) o->events++;
-            else if (type == 8) note_time(o, (int64_t)(w & 0x0FFFFFFF) << 6);
+            else if (type == 8) {
+                scan_high(clock, (int64_t)(w & 0x0FFFFFFF) << 6, 1LL << 34);
+                note_time(o, clock->high + clock->wrap);
+            }
         }
-    } else {                                   /* EVT3: time = TIME_HIGH[23:12] | TIME_LOW[11:0] */
-        int64_t high = -1;
+    } else if (f == EVT_FMT_EVT3) {
         for (size_t i = 0; i < n; i++) {
             uint16_t w = rd16(buf + i * 2);
             unsigned type = w >> 12;
@@ -120,14 +130,21 @@ void evt_scan(evt_format_t f, const uint8_t *buf, size_t len, evt_scan_t *o) {
             case 0x2: o->events++; break;                                   /* EVT_ADDR_X */
             case 0x4: o->events += (uint64_t)popcount32(w & 0x0FFF); break; /* VECT_12 */
             case 0x5: o->events += (uint64_t)popcount32(w & 0x00FF); break; /* VECT_8 */
-            case 0x8: high = (int64_t)(w & 0x0FFF) << 12; break;           /* TIME_HIGH */
+            case 0x8: scan_high(clock, (int64_t)(w & 0x0FFF) << 12, 1LL << 24); break;
             case 0x6:                                                       /* TIME_LOW */
-                if (high >= 0) note_time(o, high | (w & 0x0FFF));
+                if (clock->high >= 0) note_time(o, clock->wrap + (clock->high | (w & 0x0FFF)));
                 break;
             default: break;
             }
         }
     }
+    if (o->last_time_us >= 0) clock->last = o->last_time_us;
+    else if (len) o->first_time_us = o->last_time_us = clock->last;
+}
+
+void evt_scan(evt_format_t f, const uint8_t *buf, size_t len, evt_scan_t *o) {
+    evt_clock_t clock = {.high = -1, .last = -1};
+    evt_scan_stream(f, &clock, buf, len, o);
 }
 
 /* ------------------------------------------------------------ live picture */

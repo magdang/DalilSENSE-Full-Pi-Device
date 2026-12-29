@@ -41,6 +41,10 @@ typedef struct {
 
 void evt_scan(evt_format_t f, const uint8_t *buf, size_t len, evt_scan_t *out);
 
+/* Initialize high and last to -1. Carry TIME_HIGH and wraps across buffer boundaries. */
+typedef struct { int64_t high, last, wrap; } evt_clock_t;
+void evt_scan_stream(evt_format_t f, evt_clock_t *clock, const uint8_t *buf, size_t len, evt_scan_t *out);
+
 /* A picture of the events, for a live view. One byte per pixel: EVT_VIEW_NONE where nothing
  * happened, EVT_VIEW_ON where the brightness went up, EVT_VIEW_OFF where it went down (the last
  * event at a pixel wins). Feed it the valid data of each camera buffer, in order: an EVT3 row
