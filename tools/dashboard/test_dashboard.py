@@ -277,9 +277,16 @@ class ThreeCameras(unittest.TestCase):
         self.assertNotEqual((rgb / name).read_bytes(), (rgb / "annotated" / name).read_bytes())
         clean_files = {frame["file"] for frame in clean}
         self.assertTrue(all(row["anchor_files"] in clean_files for row in sync_rows(g)))
+        (rgb / ".rgbget-interrupted").write_bytes(b"unfinished image")
+        staging = g / ("sync-" + g.name) / ".sync-interrupted"
+        staging.mkdir()
+        (staging / "sync.csv").write_text("unfinished sync")
         archive = self.d.get("/download/%s.tar" % g.name)[1]
         with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
-            self.assertIn(f"{g.name}/{rgb.name}/annotated/{name}", tar.getnames())
+            names = tar.getnames()
+            self.assertIn(f"{g.name}/{rgb.name}/annotated/{name}", names)
+            self.assertIn(f"{g.name}/sync-{g.name}/sync.csv", names)
+            self.assertFalse(any("interrupted" in path for path in names))
 
 
 class Faults(unittest.TestCase):

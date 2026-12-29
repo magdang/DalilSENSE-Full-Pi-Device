@@ -2449,8 +2449,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             with tarfile.open(fileobj=Chunked(), mode="w|") as tar:
                 def add(path):
                     name = str(Path(group) / path.relative_to(gdir))
-                    # An atomic writer can remove its temporary file before tar can stat it.
-                    if path == run_path or re.search(r"\.tmp(?:\.?[0-9]+)?$", path.name):
+                    # Atomic staging files can disappear during export or survive a forced stop.
+                    if (path == run_path or path.name.startswith((".rgbget-", ".sync-"))
+                            or re.search(r"\.tmp(?:\.?[0-9]+)?$", path.name)):
                         return
                     tar.add(path, arcname=name, recursive=False)
                     if not path.is_symlink() and path.is_dir():
