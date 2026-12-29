@@ -28,12 +28,13 @@ brought into its range and noted. run.json keeps what was asked ("picture"), wha
 camera ("controls_sent") and what the camera reported for the last frame ("camera_reported").
 
 Object detection (--detect MODEL.rpk; off unless asked): the AI Camera runs the model on its own chip
-and sends the objects it found with every frame, so the Pi only reads a short list (no picture is
-analysed on the Pi, nothing is drawn here). Only models that finish their work on the camera are
+and sends the objects it found with the frame metadata, so the Pi only reads a short list. Only models that finish their work on the camera are
 used (the "_pp" files in /usr/share/imx500-models, e.g. the MobileNet SSD one). The objects of
-every saved image go to detections.csv (idx, mono_ns, wall_ms, file, label, score, and the box in
+each saved image with a detection result go to detections.csv (idx, mono_ns, wall_ms, file, label, score, and the box in
 pixels of the saved image); the preview carries them for the live view, which draws the boxes in
 the browser. If the model cannot be loaded, the camera runs without detection and says why.
+--save-annotated saves matching copies under annotated/. annotated/frames.csv identifies the source
+frame and whether it had objects, no objects, or no inference result. The clean images stay unchanged.
 
 While running it also writes (for the dashboard)
   --preview FILE   newest image as a small JPEG, replaced at every camera frame (--preview-fps caps
@@ -42,26 +43,32 @@ While running it also writes (for the dashboard)
                    with detection, " det=[[label, score, x, y, w, h], ...]" follows (0 to 1 of the picture).
   --status FILE    JSON: mode, capture fps, images saved, dropped, MB written, exposure
 
-Exit code: 0 clean; 3 images were dropped (disk too slow); 4 no camera / picamera2 missing.
+Exit codes: 0 clean; 1 capture or output failure; 3 dropped images; 4 no camera / picamera2; 5 low storage.
 Needs python3-picamera2 (and the imx500 firmware package for the AI Camera), numpy, Pillow.
 """
 import argparse
 import csv
+import errno
 import io
 import json
+import math
 import os
 import queue
 import shutil
 import signal
 import sys
+import tempfile
 import threading
 import time
+from contextlib import suppress
+from numbers import Integral, Real
 from pathlib import Path
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 
-EXIT_DROPPED, EXIT_NO_CAMERA = 3, 4
+EXIT_ERROR, EXIT_DROPPED, EXIT_NO_CAMERA, EXIT_LOW_DISK = 1, 3, 4, 5
+WRITER_SHUTDOWN_TIMEOUT = 30
 # Names of the classes of the ready-made detection models (COCO), used when the model file brings none.
 COCO = ("person,bicycle,car,motorcycle,airplane,bus,train,truck,boat,traffic light,fire hydrant,-,stop sign,"
         "parking meter,bench,bird,cat,dog,horse,sheep,cow,elephant,bear,zebra,giraffe,-,backpack,umbrella,-,-,"
@@ -71,6 +78,7 @@ COCO = ("person,bicycle,car,motorcycle,airplane,bus,train,truck,boat,traffic lig
         "laptop,mouse,remote,keyboard,cell phone,microwave,oven,toaster,sink,refrigerator,-,book,clock,vase,"
         "scissors,teddy bear,hair drier,toothbrush").split(",")
 AWB_MODES = ("auto", "incandescent", "tungsten", "fluorescent", "indoor", "daylight", "cloudy", "manual")
+FRAME_FIELDS = ("ExposureTime", "AnalogueGain", "DigitalGain", "Lux")
 STOP = threading.Event()
 
 
@@ -85,10 +93,16 @@ def boot_ns():
 
 
 def atomic_write(path, data):
-    tmp = "%s.tmp%d" % (path, os.getpid())
-    with open(tmp, "wb") as f:
-        f.write(data)
-    os.replace(tmp, path)
+    fd, tmp = tempfile.mkstemp(prefix=".rgbget-", dir=Path(path).parent)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            if f.write(data) != len(data):
+                raise OSError(errno.EIO, "short write to %s" % path)
+        os.replace(tmp, path)
+    except BaseException:
+        with suppress(OSError):
+            os.unlink(tmp)
+        raise
 
 
 def with_time(jpeg, mono_ns, dets=None):
@@ -96,17 +110,65 @@ def with_time(jpeg, mono_ns, dets=None):
     JPEG for every reader)."""
     note = b"t_mono_ns=%d" % mono_ns
     if dets is not None:
-        note += b" det=" + json.dumps([[d[0]] + [round(v, 4) for v in d[1:]] for d in dets], separators=(",", ":")).encode()
+        # Bound label length so 100 detections fit in one JPEG comment even with escaped Unicode.
+        note += b" det=" + json.dumps([[d[0][:40]] + [round(v, 4) for v in d[1:]] for d in dets],
+                                     separators=(",", ":"), allow_nan=False).encode()
     return jpeg[:2] + b"\xff\xfe" + (len(note) + 2).to_bytes(2, "big") + note + jpeg[2:]
 
 
 def encode(img, fmt, quality):
     out = io.BytesIO()
+    if not isinstance(img, Image.Image):
+        img = Image.fromarray(img)
     if fmt == "png":
-        Image.fromarray(img).save(out, "PNG", compress_level=1)
+        img.save(out, "PNG", compress_level=1)
     else:
-        Image.fromarray(img).save(out, "JPEG", quality=quality)
+        img.save(out, "JPEG", quality=quality)
     return out.getvalue()
+
+
+def pixel_boxes(detections, width, height):
+    """Convert normalized boxes once so the overlay and detections.csv agree."""
+    boxes = []
+    for label, score, x, y, w, h in detections or ():
+        left, top = round(x * width), round(y * height)
+        right, bottom = round((x + w) * width), round((y + h) * height)
+        if right > left and bottom > top:
+            boxes.append((label, score, left, top, right - left, bottom - top))
+    return boxes
+
+
+def clip_box(x, y, w, h, width, height, rotate):
+    left, top = max(0, x), max(0, y)
+    right, bottom = min(width, x + w), min(height, y + h)
+    if right <= left or bottom <= top:
+        return None
+    if rotate == 180:
+        left, right = width - right, width - left
+        top, bottom = height - bottom, height - top
+    return left / width, top / height, (right - left) / width, (bottom - top) / height
+
+
+def annotate(img, boxes):
+    result = Image.fromarray(img).copy()
+    draw = ImageDraw.Draw(result)
+    ink = (255, 238, 72)
+    for label, score, x, y, w, h in boxes:
+        draw.rectangle((x, y, x + w - 1, y + h - 1), outline=ink, width=2)
+        text = "%s %.0f%%" % (str(label)[:32], score * 100)
+        try:
+            draw.text((x + 3, y + 2), text, fill=ink)
+        except UnicodeError:
+            draw.text((x + 3, y + 2), text.encode("ascii", "replace").decode("ascii"), fill=ink)
+    return result
+
+
+def finite_number(value):
+    if isinstance(value, Real) and not isinstance(value, bool):
+        with suppress(OverflowError):
+            if math.isfinite(value):
+                return int(value) if isinstance(value, Integral) else float(value)
+    return None
 
 
 def reported(md):
@@ -115,10 +177,13 @@ def reported(md):
     for key, name, nd in (("ExposureTime", "exposure_us", 0), ("AnalogueGain", "analogue_gain", 3),
                           ("DigitalGain", "digital_gain", 3), ("ColourTemperature", "colour_temperature_k", 0),
                           ("Lux", "lux", 1)):
-        if isinstance(md.get(key), (int, float)):
-            out[name] = round(md[key], nd) if nd else int(md[key])
+        value = finite_number(md.get(key))
+        if value is not None:
+            out[name] = round(float(value), nd) if nd else int(value)
     try:
-        out["colour_gains"] = [round(float(g), 3) for g in md["ColourGains"]]
+        red, blue = map(finite_number, md["ColourGains"])
+        if red is not None and blue is not None:
+            out["colour_gains"] = [round(red, 3), round(blue, 3)]
     except (KeyError, TypeError, ValueError):
         pass
     return out
@@ -155,12 +220,17 @@ class PiCam:
         self.model = str(pick.get("Model", "?"))
         self.notes = []
         self.imx = None
-        if a.detect != "off":                         # the model goes onto the camera's chip, before the camera opens
+        if a.detect != "off" and "imx500" not in self.model.lower():
+            self.notes.append("object detection is off: the selected camera is not an IMX500")
+        elif a.detect != "off":                       # the model goes onto the camera's chip, before the camera opens
             try:
                 if not os.path.exists(a.detect):
                     raise FileNotFoundError("no model file %s (sudo apt install imx500-models)" % a.detect)
                 from picamera2.devices import IMX500
-                self.imx = IMX500(a.detect)
+                multiple = sum("imx500" in str(i.get("Model", "")).lower() for i in infos) > 1
+                self.imx = IMX500(a.detect, camera_id=pick["Id"]) if multiple else IMX500(a.detect)
+                if self.imx.camera_num != pick.get("Num", 0):
+                    raise ValueError("model loaded on a different camera than the one selected")
                 intr = getattr(self.imx, "network_intrinsics", None)
                 task = getattr(intr, "task", None)
                 if task and task != "object detection":
@@ -174,18 +244,30 @@ class PiCam:
                 self.notes.append("object detection is off: %s" % e)
                 self.imx = None
         self.cam = Picamera2(int(pick.get("Num", 0)))
+        try:
+            self._start(a, libcamera)
+        except Exception:
+            with suppress(Exception):
+                self.close()
+            raise
+
+    def _start(self, a, libcamera):
         frame_us = int(round(1e6 / a.fps))
         turn = libcamera.Transform(hflip=1, vflip=1) if a.rotate == 180 else libcamera.Transform()
         cfg = self.cam.create_video_configuration(
             main={"size": a.size, "format": "BGR888"},            # picamera2's "BGR888" = R, G, B in memory
             controls={"FrameDurationLimits": (frame_us, frame_us)}, buffer_count=6, transform=turn)
         self.cam.configure(cfg)
+        config = self.cam.camera_configuration()
+        self.size = tuple(config["main"]["size"])
+        if len(self.size) != 2 or any(type(v) is not int or v <= 0 for v in self.size):
+            raise ValueError("invalid configured RGB size: %r" % (self.size,))
         self.cam.start()
         self.limits, self.sent = {}, {}
         self._picture(a, libcamera.controls, frame_us)
         try:
             self.sensor = {k: (list(v) if isinstance(v, tuple) else v)
-                           for k, v in dict(self.cam.camera_configuration().get("sensor") or {}).items()}
+                           for k, v in dict(config.get("sensor") or {}).items()}
         except Exception:
             self.sensor = {}
 
@@ -203,22 +285,24 @@ class PiCam:
                 lo, hi = float(r[0]), float(r[1])
             except (TypeError, ValueError, IndexError):
                 return v
-            w = min(max(v, lo), hi) if hi > lo else v
+            w = min(max(v, lo), hi) if math.isfinite(lo) and math.isfinite(hi) and hi >= lo else v
             if abs(w - v) > 1e-9:
                 self.notes.append("%s %g is outside the camera's range %g to %g: %g used" % (name, v, lo, hi, w))
             return w
 
         try:
-            lo, hi = ranges["ExposureTime"][0], ranges["ExposureTime"][1]
-            self.limits["exposure_ms"] = [round(lo / 1000, 3), round(min(hi, frame_us) / 1000, 3)]
-            self.limits["gain"] = [float(ranges["AnalogueGain"][0]), float(ranges["AnalogueGain"][1])]
+            lo, hi = map(float, ranges["ExposureTime"][:2])
+            gain = list(map(float, ranges["AnalogueGain"][:2]))
+            if all(map(math.isfinite, (lo, hi, *gain))):
+                self.limits["exposure_ms"] = [round(lo / 1000, 3), round(min(hi, frame_us) / 1000, 3)]
+                self.limits["gain"] = gain
         except Exception:
             pass
         want = []
         if a.exposure_ms > 0:                         # a fixed exposure time; it cannot be longer than one frame
             want.append(("ExposureTime", int(min(fit("ExposureTime", a.exposure_ms * 1000), frame_us))))
         elif a.exposure == "short":                   # automatic, preferring short exposures: less blur while walking
-            want.append(("AeExposureMode", C.AeExposureModeEnum.Short))
+            want.append(("AeExposureMode", getattr(getattr(C, "AeExposureModeEnum", None), "Short", None)))
         if a.gain > 0:
             want.append(("AnalogueGain", float(fit("AnalogueGain", a.gain))))
         if a.ev and not (a.exposure_ms > 0 and a.gain > 0):
@@ -226,7 +310,7 @@ class PiCam:
         if a.awb == "manual":
             want.append(("ColourGains", (float(fit("ColourGains", a.red_gain)), float(fit("ColourGains", a.blue_gain)))))
         elif a.awb != "auto":
-            want.append(("AwbMode", getattr(C.AwbModeEnum, a.awb.capitalize(), None)))
+            want.append(("AwbMode", getattr(getattr(C, "AwbModeEnum", None), a.awb.capitalize(), None)))
         for name, v, neutral in (("Brightness", a.brightness, 0.0), ("Contrast", a.contrast, 1.0),
                                  ("Saturation", a.saturation, 1.0), ("Sharpness", a.sharpness, 1.0)):
             if abs(v - neutral) > 1e-9:
@@ -244,29 +328,44 @@ class PiCam:
         """The objects the camera found in this frame: [(label, score, x, y, w, h)], the box as 0 to 1 of the
         picture. None if this frame came without a result. Only a short list is read; no image work."""
         if self.imx is None:
-            return []
+            return None
         try:
             outs = self.imx.get_outputs(md, add_batch=True)
             if outs is None:
                 return None
-            boxes, scores, classes = outs[0][0], outs[1][0], outs[2][0]
-            if self.box_norm:
-                boxes = boxes / self.imx.get_input_size()[1]
+            boxes, scores, classes = (np.asarray(tensor[0], dtype=float) for tensor in outs[:3])
+            if scores.ndim != 1 or classes.shape != scores.shape or boxes.shape != (scores.size, 4):
+                raise ValueError("expected N×4 boxes, N scores and N classes")
             if self.box_xy:
                 boxes = boxes[:, [1, 0, 3, 2]]
+            if self.box_norm:
+                input_w, input_h = self.imx.get_input_size()
+                boxes = boxes / (input_h, input_w, input_h, input_w)
+            width, height = self.size
             found = []
-            for i in np.argsort(-scores)[:a.detect_max]:
-                if scores[i] < a.detect_min:
-                    break
-                x, y, w, h = self.imx.convert_inference_coords(tuple(boxes[i]), md, self.cam)
-                n = int(classes[i])
-                label = self.labels[n] if 0 <= n < len(self.labels) else "class %d" % n
-                found.append((label, float(scores[i]), x / a.size[0], y / a.size[1], w / a.size[0], h / a.size[1]))
+            valid = np.flatnonzero((scores >= a.detect_min) & (scores <= 1))
+            for i in valid[np.argsort(-scores[valid])]:
+                y0, x0, y1, x1 = np.clip(boxes[i], 0, 1)
+                n = float(classes[i])
+                if not (n.is_integer() and 0 <= n <= 2**31 - 1
+                        and np.isfinite(boxes[i]).all() and x0 < x1 and y0 < y1):
+                    continue
+                rect = self.imx.convert_inference_coords((y0, x0, y1, x1), md, self.cam)
+                if not all(map(math.isfinite, rect)):
+                    continue
+                # The helper maps the crop and stream size. It does not apply the stream transform.
+                box = clip_box(*rect, width, height, a.rotate)
+                if box is not None:
+                    label = str(self.labels[int(n)]) if n < len(self.labels) else "class %d" % n
+                    found.append((label.encode("utf-8", "replace").decode("utf-8"), float(scores[i]), *box))
+                    if len(found) == a.detect_max:
+                        break
             return found
-        except Exception as e:                        # never let detection stop the camera
-            self.notes.append("object detection stopped: %s" % e)
-            self.imx = None
-            return []
+        except Exception as e:
+            note = "object detection result unavailable: %s" % e
+            if not any(n.startswith("object detection result unavailable:") for n in self.notes):
+                self.notes.append(note)
+            return None
 
     def next_frame(self, want):
         """Wait for the next frame; copy its image only if want(metadata) says so."""
@@ -280,9 +379,12 @@ class PiCam:
     def close(self):
         try:
             self.cam.stop()
-            self.cam.close()
         except Exception:
-            pass
+            with suppress(Exception):
+                self.cam.close()
+            raise
+        else:
+            self.cam.close()
 
 
 class FakeCam:
@@ -294,16 +396,17 @@ class FakeCam:
             "daylight": (1.1, 0.9), "cloudy": (1.2, 0.8)}        # red, blue against automatic
 
     def __init__(self, a):
+        self.size = a.size
         self.fps, (w, h) = a.fps, a.size
         self.notes, self.sent = [], {}
         self.limits = {"exposure_ms": [0.1, round(1000 / a.fps, 3)], "gain": [1.0, 16.0]}
         yy, xx = np.mgrid[0:h, 0:w]
-        img = np.stack([xx * 255 // max(w - 1, 1), yy * 255 // max(h - 1, 1), np.full((h, w), 90)], -1).astype(np.float32)
+        img = np.stack([xx * 255 // max(w - 1, 1), yy * 255 // max(h - 1, 1), np.full((h, w), 90)], -1).astype(float)
         self.exposure_us = int(min(a.exposure_ms, 1000 / a.fps) * 1000) if a.exposure_ms > 0 else 8000
         self.gain = min(max(a.gain, 1.0), 16.0) if a.gain > 0 else 1.0
         light = self.exposure_us / 8000 * self.gain
         if not (a.exposure_ms > 0 and a.gain > 0):
-            light *= 2.0 ** a.ev
+            light *= 2.0 ** min(max(a.ev, -32), 32)  # shortcut: fake exposure saturates, revisit for sensor calibration
         self.colour = (a.red_gain / 1.5, a.blue_gain / 1.5) if a.awb == "manual" else self.TINT.get(a.awb, (1.0, 1.0))
         img *= light
         img[..., 0] *= self.colour[0]
@@ -327,27 +430,29 @@ class FakeCam:
 
     def detections(self, md, a):
         """Made-up objects: a "person" on the moving square and a weak "chair" in a corner."""
-        s = max(8, self.h // 8)
-        x = (self.n * 7) % max(self.w - s, 1)
-        if self.turned:
-            x = self.w - x - s
-        found = [("person", 0.87, x / self.w, (self.h // 2 - s // 2) / self.h, s / self.w, s / self.h),
-                 ("chair", 0.42, 0.05, 0.6, 0.2, 0.3)]
+        x, y, s = self.target()
+        chair = clip_box(.05, .6, .2, .3, 1, 1, a.rotate)
+        found = [("person", 0.87, x / self.w, y / self.h, s / self.w, s / self.h),
+                 ("chair", 0.42, *chair)]
         return [d for d in found if d[1] >= a.detect_min][:a.detect_max]
+
+    def target(self):
+        s = min(max(8, self.h // 8), self.w, self.h)
+        x, y = (self.n * 7) % max(self.w - s + 1, 1), (self.h - s) // 2
+        return (self.w - x - s, self.h - y - s, s) if self.turned else (x, y, s)
 
     def next_frame(self, want):
         self.t_next += 1.0 / self.fps
-        time.sleep(max(0.0, self.t_next - time.monotonic()))
+        if STOP.wait(max(0.0, self.t_next - time.monotonic())):
+            return None, None
         self.n += 1
         md = {"SensorTimestamp": boot_ns(), "ExposureTime": self.exposure_us, "AnalogueGain": self.gain, "DigitalGain": 1.0,
               "Lux": 300.0, "ColourGains": (1.5 * self.colour[0], 1.5 * self.colour[1]), "ColourTemperature": 4500}
         if not want(md):
             return md, None
         img = self.base.copy()
-        h, w = img.shape[:2]
-        s = max(8, h // 8)
-        x = (self.n * 7) % max(w - s, 1)
-        img[h // 2 - s // 2:h // 2 + s // 2, x:x + s] = self.white
+        x, y, s = self.target()
+        img[y:y + s, x:x + s] = self.white
         return md, img
 
     def close(self):
@@ -355,37 +460,164 @@ class FakeCam:
 
 
 # ---------------------------------------------------------------- recorder
+def open_csv(path, header):
+    f = open(path, "xb", buffering=0)
+    try:
+        append_csv(f, [header])
+    except Exception:
+        with suppress(OSError):
+            f.close()
+        with suppress(OSError):
+            path.unlink()
+        raise
+    return f
+
+
+def append_csv(file, rows):
+    # One unbuffered batch lets a partial write roll back to the last indexed frame.
+    text = io.StringIO(newline="")
+    csv.writer(text).writerows(rows)
+    data = text.getvalue().encode("utf-8")
+    offset = file.tell()
+    try:
+        if file.write(data) != len(data):
+            raise OSError(errno.EIO, "short write to %s" % file.name)
+    except OSError:
+        with suppress(OSError):
+            file.truncate(offset)
+            file.seek(offset)
+        raise
+
+
 class Writer(threading.Thread):
     """Encodes and writes images off the capture loop. A full queue drops the image (counted)."""
 
-    def __init__(self, out, fmt, quality):
+    def __init__(self, out, fmt, quality, detecting, annotated):
         super().__init__(daemon=True)
         self.out, self.fmt, self.quality = out, fmt, quality
         self.q = queue.Queue(maxsize=8)
+        self.draining = threading.Event()
+        self.first = self.last = None
         self.saved = self.bytes = 0
+        self.det_images = self.det_objects = self.annotated_bytes = 0
         self.error = ""
-        self.csv_file = open(out / "frames.csv", "a", newline="")
-        self.csv = csv.writer(self.csv_file)
-        if self.csv_file.tell() == 0:
-            self.csv.writerow(["idx", "mono_ns", "wall_ms", "sensor_ts_ns", "exposure_us", "analogue_gain",
-                               "digital_gain", "lux", "file"])
+        self.error_code = EXIT_ERROR
+        self.csv_file = open_csv(out / "frames.csv",
+                                 ["idx", "mono_ns", "wall_ms", "sensor_ts_ns", "exposure_us",
+                                  "analogue_gain", "digital_gain", "lux", "file"])
+        self.det_file = self.annotated_file = None
+        if detecting:
+            try:
+                self.det_file = open_csv(out / "detections.csv",
+                                         ["idx", "mono_ns", "wall_ms", "file", "label", "score", "x", "y", "w", "h"])
+            except OSError:
+                with suppress(OSError):
+                    self.csv_file.close()
+                with suppress(OSError):
+                    (out / "frames.csv").unlink()
+                raise
+        self.annotations = {"enabled": annotated, "saved": 0, "unavailable": 0, "failed": 0, "error": "", "mb_written": 0.0,
+                            "index": None}
+        if annotated:
+            try:
+                directory = out / "annotated"
+                directory.mkdir(exist_ok=True)
+                self.annotated_file = open_csv(directory / "frames.csv",
+                                               ["idx", "mono_ns", "wall_ms", "file", "detection_state"])
+                self.annotations["index"] = "annotated/frames.csv"
+            except OSError as e:
+                self.annotations["error"] = str(e)
 
     def run(self):
-        while True:
-            item = self.q.get()
-            if item is None:
-                break
-            img, name, row = item
-            try:
-                data = encode(img, self.fmt, self.quality)
-                atomic_write(str(self.out / name), data)
-                self.csv.writerow(row + [name])
-                self.csv_file.flush()
-                self.saved, self.bytes = self.saved + 1, self.bytes + len(data)
-            except OSError as e:
-                self.error = str(e)
-                STOP.set()
-        self.csv_file.close()
+        try:
+            while True:
+                try:
+                    item = self.q.get(timeout=.1)
+                except queue.Empty:
+                    if self.draining.is_set():
+                        break
+                    continue
+                img, name, row, detections = item
+                image = self.out / name
+                written = False
+                try:
+                    data = encode(img, self.fmt, self.quality)
+                    atomic_write(image, data)
+                    written = True
+                    append_csv(self.csv_file, [row + [name]])
+                    self.last = {"idx": row[0], "mono_ns": row[1], "wall_ms": row[2]}
+                    self.first = self.first or self.last
+                    self.saved, self.bytes = self.saved + 1, self.bytes + len(data)
+                except Exception as e:
+                    self.error = "%s: %s" % (name, e)
+                    self.error_code = output_exit(e)
+                    if written:
+                        with suppress(OSError):
+                            image.unlink()
+                    STOP.set()
+                    break
+                boxes = pixel_boxes(detections, img.shape[1], img.shape[0])
+                if self.annotated_file:
+                    self.save_annotated(img, name, row, boxes, detections is None, data)
+                elif self.annotations["enabled"]:
+                    self.annotations["failed"] += 1
+                if self.det_file and boxes:
+                    append_csv(self.det_file, (row[:3] + [name, label, "%.3f" % score, x, y, w, h]
+                                               for label, score, x, y, w, h in boxes))
+                    self.det_images += 1
+                    self.det_objects += len(boxes)
+        except Exception as e:
+            self.error, self.error_code = str(e) or type(e).__name__, output_exit(e)
+            STOP.set()
+        finally:
+            self.close_files()
+
+    def close_files(self):
+        for file in (self.csv_file, self.det_file, self.annotated_file):
+            if file:
+                try:
+                    file.close()
+                except OSError as e:
+                    if file is self.annotated_file:
+                        self.annotations["error"] = self.annotations["error"] or str(e)
+                    elif not self.error:
+                        self.error, self.error_code = str(e), output_exit(e)
+
+    def save_annotated(self, img, name, row, boxes, unavailable, data):
+        """If this frame has no boxes, keep the clean bytes and still index the result."""
+        state = "unavailable" if unavailable else "objects" if boxes else "no_objects"
+        path = self.out / "annotated" / name
+        written = False
+        try:
+            if boxes:
+                data = encode(annotate(img, boxes), self.fmt, self.quality)
+            atomic_write(path, data)
+            written = True
+            append_csv(self.annotated_file, [row[:3] + [name, state]])
+        except Exception as e:
+            self.annotations["failed"] += 1
+            self.annotations["error"] = "%s: %s" % (name, e)
+            if written:
+                with suppress(OSError):
+                    path.unlink()
+            return
+        self.bytes += len(data)
+        self.annotated_bytes += len(data)
+        self.annotations.update(saved=self.annotations["saved"] + 1,
+                                unavailable=self.annotations["unavailable"] + unavailable,
+                                mb_written=round(self.annotated_bytes / 1e6, 1))
+
+
+def output_exit(err):
+    return EXIT_LOW_DISK if getattr(err, "errno", None) in (errno.ENOSPC, errno.EDQUOT) else EXIT_ERROR
+
+
+def disk_low(path, minimum):
+    if minimum == 0:
+        return False
+    while not path.exists() and path != path.parent:
+        path = path.parent
+    return shutil.disk_usage(path).free / 1e9 < minimum
 
 
 def parse_args():
@@ -415,6 +647,7 @@ def parse_args():
                    help="object detection on the camera: the model file (a _pp model of imx500-models), or off (default)")
     p.add_argument("--detect-min", type=float, default=0.5, help="lowest confidence kept, 0 to 1 (default 0.5)")
     p.add_argument("--detect-max", type=int, default=10, help="most objects kept per image (default 10)")
+    p.add_argument("--save-annotated", action="store_true", help="save matching annotated images (requires --detect)")
     p.add_argument("--camera", default="auto", help="libcamera camera number, or auto (the imx500 if present)")
     p.add_argument("--sensor-id", type=int, default=0, help="number used in the file names (default 0)")
     p.add_argument("--preview", help="file for the newest small JPEG")
@@ -425,74 +658,157 @@ def parse_args():
     p.add_argument("--min-free-gb", type=float, default=2.0, help="stop recording below this much free disk")
     p.add_argument("--fake", action="store_true", help="test pattern instead of a camera")
     a = p.parse_args()
-    if not a.live and not a.out:
-        p.error("give -l (live only) or -o FOLDER (record)")
+    if a.live == bool(a.out):
+        p.error("give either -l (live only) or -o FOLDER (record)")
+    for key, value in vars(a).items():
+        if isinstance(value, float) and not math.isfinite(value):
+            p.error("--%s must be finite" % key.replace("_", "-"))
     try:
         w, h = (int(v) for v in a.size.lower().split("x"))
+        if w <= 0 or h <= 0:
+            raise ValueError
         a.size = (w, h)
     except ValueError:
         p.error("--size must look like 1014x760")
-    if not 0 < a.save_fps <= a.fps:
-        p.error("--save-fps must be between 0 and --fps")
+    if not 0 < a.save_fps <= a.fps <= 30 or not math.isfinite(1e9 / a.save_fps):
+        p.error("--save-fps must have a finite frame interval and be at most --fps (maximum 30 fps)")
+    if a.preview_width <= 0 or a.preview_fps <= 0 or not math.isfinite(1e9 / a.preview_fps):
+        p.error("--preview-width and --preview-fps must be positive with a finite frame interval")
     if not (0 <= a.detect_min <= 1 and 1 <= a.detect_max <= 100):
         p.error("--detect-min must be between 0 and 1, --detect-max between 1 and 100")
+    if a.save_annotated and a.detect == "off":
+        p.error("--save-annotated requires --detect MODEL.rpk")
     if not 1 <= a.quality <= 100:
         p.error("--quality must be between 1 and 100")
     if min(a.exposure_ms, a.gain, a.red_gain, a.blue_gain, a.contrast, a.saturation, a.sharpness) < 0:
         p.error("exposure, gains, contrast, saturation and sharpness cannot be negative")
+    if max(abs(v) for v in (a.exposure_ms, a.gain, a.ev, a.red_gain, a.blue_gain, a.brightness,
+                            a.contrast, a.saturation, a.sharpness)) > np.finfo(np.float32).max:
+        p.error("picture settings must fit in a 32-bit float")
+    if a.min_free_gb < 0:
+        p.error("--min-free-gb must be a non-negative number")
     a.fps_asked, a.fps = a.fps, camera_fps(a.fps, a.save_fps)
+    if 1e6 / a.fps > min(2**31 - 1, 1e6 * threading.TIMEOUT_MAX):
+        p.error("camera frame interval is too long")
     return a
 
 
 def main():
     a = parse_args()
     recording = bool(a.out)
+    STOP.clear()
     signal.signal(signal.SIGINT, lambda *_: STOP.set())
     signal.signal(signal.SIGTERM, lambda *_: STOP.set())
+    writer = None
+    captured = dropped = idx = 0
+    status_warned = False
 
     def put_status(extra):
+        nonlocal status_warned
         if a.status:
             try:
-                atomic_write(a.status, json.dumps(extra).encode())
-            except OSError:
-                pass
+                atomic_write(a.status, json.dumps(extra, allow_nan=False).encode())
+            except (OSError, ValueError, TypeError) as e:
+                if not status_warned:
+                    print("rgbget_pi: status write failed: %s" % e, file=sys.stderr, flush=True)
+                    status_warned = True
 
+    def finish(code, reason):
+        saved = writer.saved if writer else 0
+        status = {"mode": "off", "exit_code": code, "stop_reason": reason,
+                  "captured": captured, "saved": saved, "dropped": dropped, "queued_unsaved": idx - saved,
+                  "t_wall_ms": int(time.time() * 1000)}
+        if writer:
+            status["annotations"] = dict(writer.annotations)
+        failed = code not in (0, EXIT_DROPPED)
+        if failed:
+            status["error"] = reason
+        if writer:
+            print("rgbget_pi: %d images saved, %d dropped, %d queued but unsaved, %s" %
+                  (saved, dropped, idx - saved, reason), file=sys.stderr if failed else sys.stdout, flush=True)
+        elif failed:
+            print("rgbget_pi: %s" % reason, file=sys.stderr, flush=True)
+        put_status(status)
+        return code
+
+    def sidecar(path):
+        if path:
+            path = Path(path).expanduser()
+            return path.parent.resolve() / path.name
+
+    try:
+        out = Path(a.out).expanduser().resolve() if recording else None
+        out_entry = sidecar(a.out)
+        preview, status = sidecar(a.preview), sidecar(a.status)
+        if preview is not None and preview == status:
+            raise ValueError("--preview and --status must use different files")
+        for path in (preview, status):
+            if out is not None and path is not None and (
+                path in (out, out_entry, out / "annotated") or path in out.parents or out / "annotated" in path.parents
+                or (path.parent == out and (path.name in ("frames.csv", "detections.csv", "run.json")
+                                            or path.name.startswith("rgb_capture_")))
+            ):
+                raise ValueError("preview/status path overlaps recording outputs: %s" % path)
+    except (OSError, ValueError, RuntimeError) as e:
+        # The requested status path may itself be the conflicting recording file.
+        a.status = None
+        return finish(output_exit(e), str(e))
+    a.preview = preview
+    # An in-folder status file must wait until the empty recording directory has been claimed.
+    a.status = None if out is not None and status is not None and out in status.parents else status
+    put_status({"mode": "starting", "t_wall_ms": int(time.time() * 1000)})
+
+    low_disk = "disk almost full (less than %.1f GB free)" % a.min_free_gb
+    if recording:
+        try:
+            if disk_low(out, a.min_free_gb):
+                return finish(EXIT_LOW_DISK, low_disk)
+        except OSError as e:
+            return finish(output_exit(e), "storage check failed: %s" % e)
+    if STOP.is_set():
+        return finish(0, "stopped (signal)")
     try:
         cam = FakeCam(a) if a.fake else PiCam(a)
     except NoCamera as e:
-        print("rgbget_pi: %s" % e, file=sys.stderr, flush=True)
-        put_status({"mode": "off", "error": str(e), "t_wall_ms": int(time.time() * 1000)})
-        return EXIT_NO_CAMERA
+        return finish(EXIT_NO_CAMERA, str(e))
+    except Exception as e:
+        return finish(EXIT_ERROR, "camera startup failed: %s" % e)
 
-    out = writer = det_file = det_csv = None
     detecting = a.detect != "off"
-    dets, dets_ns, det_images, det_objects = [], 0, 0, 0
     if recording:
-        out = Path(a.out).expanduser()
-        out.mkdir(parents=True, exist_ok=True)
-        writer = Writer(out, a.format, a.quality)
-        writer.start()
-        if detecting:
-            det_file = open(out / "detections.csv", "a", newline="")
-            det_csv = csv.writer(det_file)
-            if det_file.tell() == 0:
-                det_csv.writerow(["idx", "mono_ns", "wall_ms", "file", "label", "score", "x", "y", "w", "h"])
+        try:
+            out.mkdir(parents=True, exist_ok=True)
+            if any(out.iterdir()):
+                raise FileExistsError("Recording folder is not empty: %s" % out)
+            writer = Writer(out, a.format, a.quality, detecting, a.save_annotated)
+            writer.start()
+        except Exception as e:
+            with suppress(Exception):
+                cam.close()
+            if writer:
+                writer.close_files()
+            return finish(output_exit(e), "could not open recording: %s" % e)
+        if a.status is None and status is not None:
+            a.status = status
+            put_status({"mode": "starting", "t_wall_ms": int(time.time() * 1000)})
 
     boot_minus_mono = boot_ns() - time.monotonic_ns()
     wall_minus_boot_start = time.time_ns() - boot_ns()
     start_wall_ms = int(time.time() * 1000)
+    start_mono = time.monotonic()
     save_ns, frame_ns = 1e9 / a.save_fps, 1e9 / a.fps
-    step = max(1, -(-a.size[0] // max(a.preview_width, 1)))        # keep every step-th pixel for the preview
-    prev_ns = 1e9 / max(a.preview_fps, 0.1)
+    width, height = cam.size
+    preview_width = min(width, a.preview_width)
+    preview_size = (preview_width, max(1, round(height * preview_width / width)))
+    prev_ns = 1e9 / a.preview_fps
     st = {"last_saved": None, "last_prev": None, "save": False, "prev": False, "ts": 0}
-    captured = dropped = idx = 0
-    first = last = None
-    exposure_us = gain = None
-    md = {}
+    report = {}
     reason = "stopped (signal)"
+    exit_code = 0
+    ready_reported = False
     t_stat, n_stat, b_stat, fps_now, mbps = time.monotonic(), 0, 0, 0.0, 0.0
     print("rgbget_pi: %s, %dx%d, camera %.3g fps, %s" % (
-        cam.model, a.size[0], a.size[1], a.fps,
+        cam.model, width, height, a.fps,
         ("saving %.3g images/s as %s to %s" % (a.save_fps, a.format, out)) if recording else "live only"), flush=True)
     if abs(a.fps - a.fps_asked) > 1e-9:
         print("rgbget_pi: note: camera at %.3g fps, not %.3g: a whole multiple of %.3g images/s (every %d-th frame saved)" % (
@@ -501,86 +817,99 @@ def main():
         print("rgbget_pi: note: %s" % note, flush=True)
 
     def want(md):
-        ts = md.get("SensorTimestamp") or boot_ns()
+        ts = md.get("SensorTimestamp")
+        if not isinstance(ts, Integral) or isinstance(ts, bool) or not st["ts"] < ts <= 2**63 - 1:
+            raise ValueError("missing, invalid or non-increasing SensorTimestamp")
+        ts = int(ts)
         st["ts"] = ts
         # save_ns is N whole frames (camera_fps), so this limit sits half a frame before the N-th frame:
         # the N-th frame after the last saved one is taken, whatever the jitter in the timestamps.
         st["save"] = recording and (st["last_saved"] is None or ts - st["last_saved"] >= save_ns - frame_ns / 2)
-        # the same rule for the preview: with --preview-fps at or above the camera rate, every frame
-        st["prev"] = bool(a.preview) and (st["last_prev"] is None or ts - st["last_prev"] >= prev_ns - frame_ns / 2)
+        st["prev"] = bool(a.preview) and (st["last_prev"] is None or a.preview_fps >= a.fps
+                                         or ts - st["last_prev"] >= prev_ns)
         return st["save"] or st["prev"]
 
     try:
         while not STOP.is_set():
-            md, img = cam.next_frame(want)
+            frame_md, img = cam.next_frame(want)
+            if frame_md is None:
+                if STOP.is_set():
+                    break
+                raise RuntimeError("camera stopped returning frames")
             captured += 1
-            exposure_us, gain = md.get("ExposureTime", exposure_us), md.get("AnalogueGain", gain)
+            report = reported(frame_md)
             ts = st["ts"]
-            if detecting and img is not None:             # only for frames that are saved or shown
-                found = cam.detections(md, a)
-                if found is not None:
-                    dets, dets_ns = found, ts
-                elif ts - dets_ns > 300_000_000:          # no result for 0.3 s: the last one is too old to show
-                    dets = []
+            if (st["save"] or st["prev"]) and (img is None or img.shape != (height, width, 3) or img.dtype != np.uint8):
+                raise ValueError("camera returned an invalid RGB frame")
+            found = cam.detections(frame_md, a) if detecting and img is not None else None
             if st["save"] and img is not None:
                 st["last_saved"] = ts
                 wall_ms = (ts + time.time_ns() - boot_ns()) // 1_000_000
                 mono_ns = ts - boot_minus_mono
                 name = "rgb_capture_%d_%d_%d.%s" % (a.sensor_id, idx, wall_ms, a.format)
-                row = [idx, mono_ns, wall_ms, ts, md.get("ExposureTime", ""), md.get("AnalogueGain", ""),
-                       md.get("DigitalGain", ""), md.get("Lux", "")]
+                row = [idx, mono_ns, wall_ms, ts] + [finite_number(frame_md.get(k)) for k in FRAME_FIELDS]
                 try:
-                    writer.q.put_nowait((img, name, row))
-                    mark = {"idx": idx, "mono_ns": mono_ns, "wall_ms": wall_ms}
-                    if det_csv:
-                        for label, score, x, y, w, h in dets:
-                            det_csv.writerow([idx, mono_ns, wall_ms, name, label, "%.3f" % score, round(x * a.size[0]),
-                                              round(y * a.size[1]), round(w * a.size[0]), round(h * a.size[1])])
-                        det_images, det_objects = det_images + bool(dets), det_objects + len(dets)
-                    first, last, idx = first or mark, mark, idx + 1
+                    writer.q.put_nowait((img, name, row, found))
+                    idx += 1
                 except queue.Full:
                     dropped += 1
             if st["prev"] and img is not None:
                 st["last_prev"] = ts
                 try:
-                    small = encode(np.ascontiguousarray(img[::step, ::step]), "jpg", 70)
-                    atomic_write(a.preview, with_time(small, ts - boot_minus_mono, dets if detecting else None))
-                except OSError:
-                    pass
+                    small = encode(Image.fromarray(img).resize(preview_size, Image.Resampling.NEAREST), "jpg", 70)
+                    atomic_write(a.preview, with_time(small, ts - boot_minus_mono, (found or []) if detecting else None))
+                except (OSError, ValueError) as e:
+                    if not any(n.startswith("preview write failed:") for n in cam.notes):
+                        note = "preview write failed: %s" % e
+                        cam.notes.append(note)
+                        print("rgbget_pi: %s" % note, file=sys.stderr, flush=True)
             now = time.monotonic()
-            if now - t_stat >= 1.0:
+            ready = writer is None or writer.saved > 0
+            if (ready and not ready_reported) or now - t_stat >= 1.0:
+                ready_reported = ready
                 written = writer.bytes if writer else 0
-                fps_now, mbps = (captured - n_stat) / (now - t_stat), (written - b_stat) / 1e6 / (now - t_stat)
+                if now - t_stat >= 1.0:
+                    fps_now, mbps = (captured - n_stat) / (now - t_stat), (written - b_stat) / 1e6 / (now - t_stat)
                 t_stat, n_stat, b_stat = now, captured, written
-                put_status({"mode": "recording" if recording else "live", "camera": cam.model, "size": list(a.size),
+                exposure_us, gain = report.get("exposure_us"), report.get("analogue_gain")
+                mode = "starting" if not ready else "recording" if recording else "live"
+                put_status({"mode": mode, "camera": cam.model, "size": list(cam.size),
                             "capture_fps": round(fps_now, 1), "save_fps": a.save_fps, "format": a.format,
                             "saved": writer.saved if writer else 0, "dropped": dropped,
                             "mb_written": round(written / 1e6, 1), "mb_per_s": round(mbps, 2),
                             "exposure_ms": round(exposure_us / 1000, 2) if exposure_us else None,
-                            "gain": round(gain, 2) if gain else None, "colour_gains": reported(md).get("colour_gains"),
+                            "gain": round(gain, 2) if gain else None, "colour_gains": report.get("colour_gains"),
                             "limits": cam.limits, "notes": cam.notes,
-                            "detect": {"on": detecting and getattr(cam, "imx", True) is not None, "objects": len(dets)} if detecting else None,
+                            "detect": {"on": getattr(cam, "imx", True) is not None, "objects": len(found or ())} if detecting else None,
+                            "annotations": dict(writer.annotations) if writer else None,
                             "t_wall_ms": int(time.time() * 1000)})
-                if det_file:
-                    det_file.flush()
-                if recording and shutil.disk_usage(out).free < a.min_free_gb * 1e9:
-                    reason = "disk almost full (less than %.1f GB free)" % a.min_free_gb
+                if recording and disk_low(out, a.min_free_gb):
+                    reason, exit_code = low_disk, EXIT_LOW_DISK
                     break
-    except Exception as e:                                # camera error mid-run: close the files properly
-        reason = "camera error: %s" % e
-        print("rgbget_pi: %s" % reason, file=sys.stderr, flush=True)
+    except Exception as e:
+        exit_code = output_exit(e)
+        reason = "capture failed: %s" % e
     finally:
-        cam.close()
+        if writer:
+            writer.draining.set()
+        try:
+            cam.close()
+        except Exception as e:
+            if not exit_code:
+                reason, exit_code = "camera shutdown failed: %s" % e, EXIT_ERROR
+            else:
+                cam.notes.append("camera shutdown failed: %s" % e)
 
-    if det_file:
-        det_file.close()
     if writer:
-        writer.q.put(None)
-        writer.join(timeout=30)
+        writer.join(timeout=WRITER_SHUTDOWN_TIMEOUT)
+        if writer.is_alive():
+            return finish(EXIT_ERROR, "writer did not stop within %g seconds; recording may be partial" % WRITER_SHUTDOWN_TIMEOUT)
         if writer.error:
-            reason = "write error: %s" % writer.error
+            reason, exit_code = "write error: %s" % writer.error, writer.error_code
+        if dropped and not exit_code:
+            reason, exit_code = "stopped with queue drops", EXIT_DROPPED
         stop_wall_ms = int(time.time() * 1000)
-        run = {"recorder": "rgbget_pi", "camera": cam.model, "fake": a.fake, "size": list(a.size),
+        run = {"recorder": "rgbget_pi", "camera": cam.model, "fake": a.fake, "size": list(cam.size),
                "sensor_mode": cam.sensor, "capture_fps": a.fps, "capture_fps_asked": a.fps_asked,
                "save_fps": a.save_fps, "format": a.format,
                "jpeg_quality": a.quality if a.format == "jpg" else None, "rotate_deg": a.rotate,
@@ -591,24 +920,27 @@ def main():
                            "blue_gain": a.blue_gain if a.awb == "manual" else None,
                            "brightness": a.brightness, "contrast": a.contrast, "saturation": a.saturation,
                            "sharpness": a.sharpness},
-               "controls_sent": cam.sent, "camera_reported": reported(md),
+               "controls_sent": cam.sent, "camera_reported": report,
                "detection": {"model": a.detect, "ran": getattr(cam, "imx", True) is not None, "min_score": a.detect_min,
-                             "max_objects_per_image": a.detect_max, "images_with_objects": det_images,
-                             "objects_written": det_objects, "file": "detections.csv",
-                             "box": "x, y, w, h in pixels of the saved image, from its top left"} if detecting else None,
+                              "max_objects_per_image": a.detect_max, "images_with_objects": writer.det_images,
+                              "objects_written": writer.det_objects, "file": "detections.csv",
+                              "box": "x, y, w, h in pixels of the saved image, from its top left"} if detecting else None,
+               "annotations": dict(writer.annotations),
                "frames_captured": captured, "frames_saved": writer.saved, "frames_dropped_queue_full": dropped,
-               "mb_written": round(writer.bytes / 1e6, 1), "first_frame": first, "last_frame": last,
+               "frames_queued_unsaved": idx - writer.saved, "exit_code": exit_code,
+               "mb_written": round(writer.bytes / 1e6, 1), "first_frame": writer.first, "last_frame": writer.last,
                "start_wall_ms": start_wall_ms, "stop_wall_ms": stop_wall_ms,
-               "duration_s": round((stop_wall_ms - start_wall_ms) / 1000, 1), "stop_reason": reason,
+               "duration_s": round(time.monotonic() - start_mono, 1), "stop_reason": reason,
                "clock": "sensor_ts_ns = libcamera SensorTimestamp (CLOCK_BOOTTIME); mono_ns = the same instant "
                         "on CLOCK_MONOTONIC (evtget's clock); wall_ms = the same instant as Unix ms",
                "boottime_minus_monotonic_ns": boot_minus_mono,
                "wall_minus_boottime_ns_start": wall_minus_boot_start,
                "wall_minus_boottime_ns_stop": time.time_ns() - boot_ns()}
-        (out / "run.json").write_text(json.dumps(run, indent=2))
-        print("rgbget_pi: %d images saved, %d dropped, %s" % (writer.saved, dropped, reason), flush=True)
-    put_status({"mode": "off", "t_wall_ms": int(time.time() * 1000)})
-    return EXIT_DROPPED if dropped else 0
+        try:
+            atomic_write(out / "run.json", json.dumps(run, indent=2, allow_nan=False).encode())
+        except (OSError, ValueError, TypeError) as e:
+            return finish(output_exit(e), "metadata write failed: %s" % e)
+    return finish(exit_code, reason)
 
 
 if __name__ == "__main__":
