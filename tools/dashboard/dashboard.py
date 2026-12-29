@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""DalilSENSE Pi 5 dashboard: record the event camera (and, if ticked, the RGB and thermal cameras) and
-watch them live from a phone.
+"""DalilSENSE Pi 5 dashboard: preview and record selected event, RGB, and thermal cameras.
 
     python3 ~/tools/dashboard/dashboard.py          # then open http://<pi-address>:8080
 
@@ -11,7 +10,7 @@ What it does
     the time the camera took it (newest frame only, so a slow phone never builds up delay). The
     page draws the frames on a steady clock, a moment behind, so uneven Wi-Fi does not show and
     both views stay in step.
-  * Start / Stop: runs evtget into ~/data/<group>/ ; group = time of the Start click.
+  * Start / Stop: records the selected sensors into ~/data/<group>/; group = time of the Start click.
     ~/data/<group>/run.json keeps both click times (wall clock ms + monotonic ns).
   * RGB camera (Raspberry Pi AI Camera): tools/rgbget/rgbget_pi.py shows it live and, when
     "RGB camera" is ticked, saves images into ~/data/<group>/rgb-<group>/ during the
@@ -25,12 +24,12 @@ What it does
     input voltage when readable), temperature, disk space, Wi-Fi.
   * After Stop: sync-<group>/sync.csv pairs every RGB image with the event data and the thermal images
     of that moment, in the Jetson dashboard's format (see pisync.py).
-  * A recording can be given a name on the page ("Name" / "Rename" in the list). The name is kept in
+  * A recording can be given a name on the page ("Rename" in the list). The name is kept in
     <group>/run.json ("name"), shown in the list and put into the download's file name
     (<group>_<name>.tar). Folder names never change, so the data keeps the Jetson's layout.
   * Recordings list with one-click download (one .tar per recording). Folder names follow the
     Jetson: ~/data/<group>/evt-<group>/, rgb-<group>/, thermal-<group>/, sync-<group>/sync.csv, run.json.
-  * Camera settings on the page ("Show settings" in the Record box), no code to change: for the event
+  * Camera settings on the page, no code to change: for the event
     camera the rate cap, the six biases, the data format and the live view's rotation; for the RGB
     camera images per second, size, file format, exposure, white balance, the picture's look and object
     detection (run by the AI Camera's own chip; the page draws the boxes, the Pi draws nothing); for the
@@ -38,10 +37,7 @@ What it does
     A change is kept on the Pi (~/.config/dalil/dashboard.json), restarts that camera's live view so it
     shows at once, and is written into every recording: <group>/run.json ("settings"), the event
     recorder's run.json (the values read back from the camera) and the RGB recorder's run.json.
-  * The page looks like the Jetson's "Wearable sensor recorder" (white), with the RGB images per
-    second and image size under "Show settings" in the Record box; logos and colours follow the ImpactLab project
-    page (cmu-impactlab.org/projects/dalilsense): ImpactLab logo at the top, CMU-Q, CS and S3D
-    logos at the bottom (files in logos/).
+  * The recordings list groups streams by session; Details shows the files and settings for a run.
 
 Only Python's standard library + numpy + Pillow. Settings can be changed with
 environment variables (DALIL_PORT, DALIL_DATA, DALIL_EVTGET; DALIL_RGB=0 or DALIL_THERMAL=0 to hide
@@ -50,6 +46,7 @@ the RGB or the thermal cameras). The camera settings' first values can be given 
 DALIL_RGB_FORMAT, DALIL_RGB_ROTATE, DALIL_THERMAL_PORTS, DALIL_THERMAL_ROTATE); what is chosen on the
 page replaces them.
 """
+import contextlib
 import ctypes
 import glob
 import html
@@ -79,9 +76,16 @@ from PIL import Image
 HOME = Path.home()
 HERE = Path(__file__).resolve().parent
 PORT = int(os.environ.get("DALIL_PORT", "8080"))
+BIND = os.environ.get("DALIL_BIND", "0.0.0.0")
 DATA = Path(os.environ.get("DALIL_DATA", HOME / "data"))
+MIN_FREE_GB = 2
+LOW_STORAGE_EXIT = 5
+RECORDER_DRAIN_SECONDS = 65
+SHUTDOWN_SECONDS = 80
+CLOSING = threading.Event()
+EVENT = os.environ.get("DALIL_EVENT", "1") == "1"
 EVTGET = os.environ.get("DALIL_EVTGET", str(HOME / "tools/evtget/evtget"))
-SETUP = os.environ.get("DALIL_SETUP", str(HOME / "rpi-sensor-drivers/rp5_setup_v4l.sh"))
+SETUP = os.environ.get("DALIL_SETUP", str(HOME / "tools/event-camera/rp5_setup_v4l.sh"))
 EVT_DEVICE = os.environ.get("DALIL_EVT_DEVICE", "")      # event camera's /dev/videoN; empty = find it
 # The camera settings below (to SETTINGS) are only the first values: the page changes them (class Settings)
 FORMAT = os.environ.get("DALIL_FORMAT", "evt3")          # camera format: evt3 (default), evt21 or evt2
@@ -173,6 +177,7 @@ def _spec():
         view_fps = 30
     sizes = RGB_SIZES if RGB_SIZE in RGB_SIZES else RGB_SIZES + (RGB_SIZE,)
     sp = {
+        "record_evt": flag("event camera", EVENT, None),
         "record_rgb": flag("RGB camera", True, None),
         # RGB camera: what is saved
         "rgb_fps": num("images per second", fps, 1, 30, None),
@@ -200,6 +205,7 @@ def _spec():
         "rgb_detect_min": num("lowest confidence", 0.5, 0.05, 0.95, "rgb"),
         "rgb_detect_max": num("most objects per image", 10, 1, 20, "rgb", "int"),
         "rgb_detect_show": flag("show detections in the live view", True, None),
+        "rgb_detect_annotated": flag("save annotated RGB frames", True, None),
         # event camera
         "evt_erc": num("rate cap", max(0, ERC), 0, 200_000_000, "evt", "int"),
         "evt_format": pick("data format", _first(FORMAT, ("evt3", "evt21", "evt2"), "evt3"), ("evt3", "evt21", "evt2"), "evt"),
@@ -283,15 +289,6 @@ class Settings:
                     {"default": sp["default"], "choices": sp.get("choices")})
                 for k, sp in self.spec.items()}
 
-    def _save(self):
-        try:
-            SETTINGS.parent.mkdir(parents=True, exist_ok=True)
-            tmp = SETTINGS.with_name(SETTINGS.name + ".tmp")
-            tmp.write_text(json.dumps(self.v, indent=1))
-            os.replace(tmp, SETTINGS)
-        except OSError:
-            pass
-
     def change(self, asked, reset=None):
         """Values from the page ({key: text}); reset = "evt", "rgb" or "thermal" puts that camera back to its defaults.
         Nothing changes if one value is wrong (ValueError). Returns the cameras whose live view must restart."""
@@ -307,9 +304,10 @@ class Settings:
             raise ValueError("the window does not fit: left + width and top + height can be at most %d" % (W - 1))
         with self.lock:
             changed = {k for k, val in new.items() if self.v[k] != val}
-            self.v.update(new)
             if changed:
-                self._save()
+                SETTINGS.parent.mkdir(parents=True, exist_ok=True)
+                write_json(SETTINGS, after)
+                self.v.update(new)
         return {self.spec[k]["cam"] for k in changed} - {None}
 
     def ask_camera(self):
@@ -317,6 +315,8 @@ class Settings:
         v4l2-ctl or the camera (the Mac, a test) the project's notes stay."""
         ctl = {}
         for dev in sorted(glob.glob("/dev/v4l-subdev*")):
+            if CLOSING.is_set():
+                break
             text = read_cmd(["v4l2-ctl", "-d", dev, "-l"], timeout=5)
             if "evt_format" in text:
                 for m in re.finditer(r"^\s*(\w+)\s+0x[0-9a-f]+\s+\(\w+\)\s*:(.*)$", text, re.M):
@@ -364,19 +364,28 @@ def evtget_can():
     return "--view" in r.stdout + r.stderr, "--roi" in r.stdout + r.stderr
 
 
+def write_json(path, data):
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    try:
+        tmp.write_text(json.dumps(data, indent=2))
+        tmp.replace(path)
+    finally:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+
+
 def write_sync(gdir):
     """After Stop: sync-<group>/sync.csv (which event data belongs to each RGB image); result into run.json."""
     try:
         info = pisync.write_sync(gdir, SYNC_MAX_GAP_MS)
     except Exception as e:                               # never let a sync problem touch the recording
-        info = {"written": False, "note": "sync failed: %s" % e}
+        info = {"written": False, "note": "sync failed: %s" % e, "error": str(e)}
     with RUN_JSON:
-        try:
-            run = json.loads((gdir / "run.json").read_text())
-            run["sync"] = info
-            (gdir / "run.json").write_text(json.dumps(run, indent=2))
-        except (OSError, ValueError):
-            pass
+        run = json.loads((gdir / "run.json").read_text())
+        run["sync_state"] = "complete" if info.get("written") else "raw-only"
+        run["sync"] = info
+        write_json(gdir / "run.json", run)
+    return info
 
 
 RUN_JSON = threading.Lock()      # one writer of a finished recording's run.json at a time (sync result, name)
@@ -389,49 +398,112 @@ def rename_recording(group, name):
     gdir = DATA / group
     if not re.fullmatch(r"g[0-9T]+Z?", group) or not gdir.is_dir():
         raise ValueError("no such recording")
-    if REC.mode == "recording" and REC.group == group:
-        raise ValueError("this recording is still running: name it after Stop")
+    if REC.busy(group):
+        raise ValueError("this recording is still running or being saved")
     name = " ".join(name.split())
     if name and not NAME_OK.fullmatch(name):
         raise ValueError("a name has 1 to 40 letters, digits, spaces, dots, dashes or underscores, and starts with a letter or digit")
     with RUN_JSON:
-        run = read_json(gdir / "run.json")
+        try:
+            run = json.loads((gdir / "run.json").read_text())
+        except FileNotFoundError:
+            run = {}
+        if not isinstance(run, dict):
+            raise ValueError("invalid recording metadata")
         run.setdefault("group", group)
         if name:
             run["name"] = name
         else:
             run.pop("name", None)
-        tmp = gdir / "run.json.tmp"
-        tmp.write_text(json.dumps(run, indent=2))
-        os.replace(tmp, gdir / "run.json")
+        write_json(gdir / "run.json", run)
     return name
 
 
 def find_evt_device():
-    """The GenX320's capture node. It is /dev/video0 while it is the only camera; with the RGB camera
-    plugged in the numbers can move, so look it up the way rp5_setup_v4l.sh does. Empty = evtget's default."""
+    """Resolve a unique GenX320 capture node; never infer it from the video node number."""
     if EVT_DEVICE:
-        return EVT_DEVICE
+        return EVT_DEVICE, ""
+    candidates = set()
+    deadline = time.monotonic() + 4
     for media in sorted(glob.glob("/dev/media*")):
-        if "genx320" in read_cmd(["media-ctl", "-d", media, "-p"], timeout=5):
-            dev = read_cmd(["media-ctl", "-d", media, "-e", "rp1-cfe-csi2_ch0"], timeout=5)
-            if dev.startswith("/dev/video"):
-                return dev
-    return ""
+        if time.monotonic() >= deadline:
+            return "", "Event camera discovery timed out."
+        graph = read_cmd(["media-ctl", "-d", media, "-p"], timeout=max(.1, deadline - time.monotonic()))
+        if "genx320" in graph.lower():
+            dev = read_cmd(["media-ctl", "-d", media, "-e", "rp1-cfe-csi2_ch0"],
+                           timeout=max(.1, deadline - time.monotonic()))
+            if re.fullmatch(r"/dev/video\d+", dev):
+                candidates.add(dev)
+    if len(candidates) == 1:
+        return candidates.pop(), ""
+    if candidates:
+        return "", "Multiple GenX320 cameras detected. Configure the event camera device explicitly."
+    return "", "GenX320 not detected. Check the event camera driver, overlay and cable."
+
+
+def interrupt(proc):
+    if proc and proc.poll() is None:
+        with contextlib.suppress(ProcessLookupError):
+            proc.send_signal(signal.SIGINT)
+
+
+def wait_process(proc, timeout):
+    if proc is None:
+        return None
+    try:
+        return proc.wait(timeout=max(0, timeout))
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        return proc.wait(timeout=2)
+
+
+def stop_live_process(recorder, timeout):
+    """Called with the camera's switch lock held."""
+    with recorder.lock:
+        proc = recorder.proc
+    interrupt(proc)
+    code = wait_process(proc, timeout)
+    with recorder.lock:
+        recorder.proc = None
+        if recorder.mode == "live":
+            recorder.mode = "off"
+    return code
+
+
+class FinalizationError(OSError):
+    def __init__(self, group, message):
+        super().__init__(message)
+        self.group = group
 
 
 class Recorder:
-    """Owns the one evtget process: live-only when idle, recording when started."""
+    """Coordinates recording sessions and owns the event camera's live or recording process."""
 
     def __init__(self):
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
+        self.control = threading.Lock()  # serialize Start and settings, apart from observable state
+        self.switch = threading.Lock()
         self.proc = None
-        self.mode = "off"            # off | live | recording
+        self.mode = "off"            # off | live | starting | recording | finalizing
+        self.event_recording = False
+        self.event_exit = None
+        self.event_retry = 0.0
+        self.event_error = ""
+        self.setup_error = ""
+        self.sensor_errors = {}
         self.group = None
         self.started_mono = None
+        self.run_order = 0
         self.error = ""
+        self.run = None
+        self.finalize_errors = {}
+        self.unreaped = {}       # keep files gated if a writer survives the drain deadline
+        self.finished = threading.Event()
+        self.finished.set()
 
     def _spawn(self, args, log_path=None):
+        if not EVT_DEV.get("path"):
+            raise OSError("No GenX320 capture device was resolved")
         c = CFG.get()
         cmd = [EVTGET, "--set-format", c["evt_format"], "--status", STATUS, "-q", "--erc", str(c["evt_erc"])]
         for name, _lo, _hi, _default in EVT_BIASES:      # always all six: the camera keeps a bias until the Pi restarts
@@ -442,8 +514,7 @@ class Recorder:
                 cmd += ["--roni"]
         if EVT_PAINTS["ok"]:
             cmd += ["--view", EVT_VIEW, "--view-fps", str(c["evt_view_fps"])]
-        if EVT_DEV["path"]:
-            cmd += ["-d", EVT_DEV["path"]]
+        cmd += ["-d", EVT_DEV["path"]]
         cmd += args
         if log_path:
             log = open(log_path, "ab")
@@ -464,102 +535,362 @@ class Recorder:
         errs = [ln for ln in lines if ln.startswith("error")]
         return (errs or lines or [""])[-1][:200]
 
-    def _stop_proc(self, timeout):
-        p = self.proc
-        self.proc = None
-        if p and p.poll() is None:
-            p.send_signal(signal.SIGINT)                 # evtget closes its files cleanly
-            try:
-                p.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                p.kill()
-                p.wait()
-        return p.returncode if p else None
+    def event_available(self):
+        return EVENT and bool(shutil.which(EVTGET))
 
-    def start_live(self):
+    def pending_writers(self):
         with self.lock:
-            if self.mode == "recording":
-                return
-            self._stop_proc(5)
+            for group, procs in list(self.unreaped.items()):
+                if all(proc.poll() is not None for proc in procs):
+                    del self.unreaped[group]
+            return bool(self.unreaped)
+
+    def busy(self, group):
+        with self.lock:
+            self.pending_writers()
+            return group in self.unreaped or (self.group == group and self.mode in ("starting", "recording", "finalizing"))
+
+    def start_live(self, restart=False):
+        if not self.event_available():
+            return
+        with self.switch:
+            with self.lock:
+                if (CLOSING.is_set() or self.mode in ("starting", "finalizing") or self.event_recording
+                        or (not restart and (self.proc is not None or time.monotonic() < self.event_retry))
+                        or self.pending_writers()):
+                    return
+                self.event_retry = time.monotonic() + 5
             try:
-                os.remove(STATUS)
-            except OSError:
-                pass
-            self.proc = self._spawn(["-l"])
-            self.mode = "live"
+                stop_live_process(self, 5)
+                device, error = find_evt_device()
+                with self.lock:
+                    EVT_DEV["path"], self.event_error = device, error
+                if device and not CLOSING.is_set():
+                    Path(STATUS).unlink(missing_ok=True)
+                    proc = self._spawn(["-l"])
+                    with self.lock:
+                        self.proc = proc
+                        if self.mode == "off":
+                            self.mode = "live"
+            except (OSError, subprocess.SubprocessError) as e:
+                with self.lock:
+                    self.event_error = "Event camera live view could not start: %s" % e
 
     def start_recording(self):
-        with self.lock:
-            if self.mode == "recording":
-                return self.group
-            click_wall, click_mono = now_wall_ms(), time.monotonic_ns()
-            self._stop_proc(5)
-            group = time.strftime("g%Y%m%dT%H%M%S", time.localtime(click_wall / 1000))
-            gdir = DATA / group
-            gdir.mkdir(parents=True, exist_ok=True)
-            c = CFG.get()
-            run = {"group": group, "start_click_wall_ms": click_wall, "start_click_mono_ns": click_mono,
-                   "camera_format": c["evt_format"], "erc_events_per_s": c["evt_erc"], "recorder": "evtget",
-                   "event_camera": {"data_format": c["evt_format"], "rate_cap_events_per_s": c["evt_erc"],
-                                    "biases": {b[0]: c["evt_" + b[0]] for b in EVT_BIASES},
-                                    "region_of_interest": None if c["evt_roi"] == "off" or not EVT_ROI["ok"] else {
-                                        "keeps_events": c["evt_roi"] + " the window", "left": c["evt_roi_x"],
-                                        "top": c["evt_roi_y"], "width": c["evt_roi_w"], "height": c["evt_roi_h"]},
-                                    "ranges_from": CFG.limits_from},
-                   "rgb": RGBREC.settings() if RGBREC.will_record() else None,
-                   "thermal": THERMREC.settings() if THERMREC.will_record() else None,
-                   "settings": c,                        # everything chosen on the page for this recording
-                   "settings_note": "settings = the page's values at Start. What the cameras really used: "
-                                    "evt-<group>/run.json camera_controls (read back from the event camera) and "
-                                    "rgb-<group>/run.json picture, controls_sent, camera_reported. Thermal cameras found: "
-                                    "thermal-<group>/run.json cameras."}
-            (gdir / "run.json").write_text(json.dumps(run, indent=2))
-            self.proc = self._spawn(["-o", str(gdir / ("evt-" + group)), "--min-free-gb", "2"], gdir / "evtget.log")
-            self.mode, self.group, self.started_mono, self.error = "recording", group, time.monotonic(), ""
-            RGBREC.start_recording(gdir)                 # after evtget, so the events never wait for it
-            THERMREC.start_recording(gdir)
-            return group
+        if not self.control.acquire(blocking=False):
+            raise ValueError("Another Start or settings change is in progress.")
+        try:
+            with self.lock:
+                if CLOSING.is_set() or self.mode == "finalizing" or self.pending_writers():
+                    raise ValueError("The recorder is saving or shutting down. Try again when it is ready.")
+                if self.mode == "recording":
+                    return self.group
+                self.mode = "starting"
+                self.sensor_errors, self.error = {}, ""
+            return self._start_recording()
+        finally:
+            with self.lock:
+                if self.mode == "starting":
+                    self.mode, self.group = ("live" if self.proc else "off"), None
+            self.control.release()
 
-    def stop_recording(self, reason="stop click"):
+    def _start_recording(self):
+        c = CFG.get()
+        requested = [sensor for sensor, key in (("evt", "record_evt"), ("rgb", "record_rgb"),
+                     ("thermal", "record_thermal")) if c[key]]
+        errors = {}
+        event = "evt" in requested and self.event_available()
+        if event:
+            with self.switch:
+                if not EVT_DEV.get("path") and time.monotonic() >= self.event_retry:
+                    device, error = find_evt_device()
+                    with self.lock:
+                        EVT_DEV["path"], self.event_error = device, error
+                        self.event_retry = time.monotonic() + 5
+            event = bool(EVT_DEV.get("path"))
+        if "evt" in requested and not event:
+            errors["evt"] = self.event_error or "Event recorder unavailable."
+        for side in (RGBREC, THERMREC):
+            if side.SENSOR in requested and not side.available():
+                errors[side.SENSOR] = "%s recorder unavailable." % side.NAME
+        if not requested:
+            raise ValueError("Choose at least one sensor to record.")
+        if all(sensor in errors for sensor in requested):
+            raise ValueError(" ".join(errors.values()))
+        if shutil.disk_usage(DATA).free < MIN_FREE_GB * 1e9:
+            raise ValueError("Not enough storage to start a recording. Free at least %d GB." % MIN_FREE_GB)
+        click_wall, click_mono = now_wall_ms(), time.monotonic_ns()
+        group = time.strftime("g%Y%m%dT%H%M%S", time.localtime(click_wall / 1000))
+        gdir = DATA / group
+        suffix = 0
+        while True:
+            if not gdir.exists():
+                with self.lock:
+                    self.group = gdir.name
+                try:
+                    gdir.mkdir()
+                    break
+                except FileExistsError:
+                    pass
+            suffix += 1
+            gdir = DATA / ("%s%03d" % (group, suffix))
+        group = gdir.name
+        if not self.run_order:
+            self.run_order = max((recording_order(g) for g in groups()), default=0)
+        self.run_order += 1
+        run = {"group": group, "start_click_wall_ms": click_wall, "start_click_mono_ns": click_mono,
+               "recording_order": self.run_order,
+               "camera_format": c["evt_format"] if event else None,
+               "erc_events_per_s": c["evt_erc"] if event else None, "recorder": "evtget" if event else None,
+               "event_camera": {"data_format": c["evt_format"], "rate_cap_events_per_s": c["evt_erc"],
+                                "biases": {b[0]: c["evt_" + b[0]] for b in EVT_BIASES},
+                                "region_of_interest": None if c["evt_roi"] == "off" or not EVT_ROI["ok"] else {
+                                    "keeps_events": c["evt_roi"] + " the window", "left": c["evt_roi_x"],
+                                    "top": c["evt_roi_y"], "width": c["evt_roi_w"], "height": c["evt_roi_h"]},
+                                 "ranges_from": CFG.limits_from} if event else None,
+               "rgb": RGBREC.settings() if RGBREC.will_record() else None,
+               "thermal": THERMREC.settings() if THERMREC.will_record() else None,
+               "settings": c,                        # everything chosen on the page for this recording
+               "settings_note": "settings = the page's values at Start. What the cameras really used: "
+                                "evt-<group>/run.json camera_controls (read back from the event camera) and "
+                                "rgb-<group>/run.json picture, controls_sent, camera_reported. Thermal cameras found: "
+                                "thermal-<group>/run.json cameras."}
+        run.update(requested_sensors=requested, sync_state="recording")
+        try:
+            write_json(gdir / "run.json", run)
+        except OSError:
+            with contextlib.suppress(OSError):
+                gdir.rmdir()
+            raise
+        started = []
+        if event:
+            with self.switch:
+                try:
+                    if CLOSING.is_set():
+                        raise OSError("Dashboard is shutting down.")
+                    stop_live_process(self, 5)
+                    if CLOSING.is_set():
+                        raise OSError("Dashboard is shutting down.")
+                    Path(STATUS).unlink(missing_ok=True)
+                    proc = self._spawn(["-o", str(gdir / ("evt-" + group)), "--min-free-gb", str(MIN_FREE_GB)], gdir / "evtget.log")
+                except (OSError, subprocess.SubprocessError) as e:
+                    errors["evt"] = "The event recorder could not start: %s" % e
+                    with self.lock:
+                        self.event_retry = time.monotonic() + 3
+                else:
+                    with self.lock:
+                        self.proc, self.event_recording, self.event_exit = proc, True, None
+                        self.event_error = ""
+                    started.append("evt")
+        for side in (RGBREC, THERMREC):
+            if side.SENSOR in requested and side.SENSOR not in errors:
+                if side.start_recording(gdir):
+                    started.append(side.SENSOR)
+                else:
+                    with side.lock:
+                        errors[side.SENSOR] = side.record_error or "%s recorder did not start." % side.NAME
+        if not started:
+            for side in (RGBREC, THERMREC):
+                side.take_recording()
+            for path in (gdir / "evtget.log", gdir / RGBREC.LOG, gdir / THERMREC.LOG, gdir / "run.json"):
+                with contextlib.suppress(OSError):
+                    path.unlink()
+            with contextlib.suppress(OSError):
+                gdir.rmdir()
+            raise ValueError(" ".join(errors.values()))
+        run.update(started_sensors=started, sensor_errors=dict(errors))
+        try:
+            write_json(gdir / "run.json", run)
+        except OSError as e:
+            with self.lock:
+                self.error = "Recording started, but its metadata could not be updated: %s" % e
         with self.lock:
-            if self.mode != "recording":
-                return None
-            click_wall, click_mono = now_wall_ms(), time.monotonic_ns()
-            code = self._stop_proc(60)
-            rgb_code = RGBREC.stop_recording()
-            thermal_code = THERMREC.stop_recording()
-            gdir = DATA / self.group
-            try:
-                run = json.loads((gdir / "run.json").read_text())
-            except (OSError, ValueError):
-                run = {}
-            run.update({"stop_click_wall_ms": click_wall, "stop_click_mono_ns": click_mono,
-                        "stop_reason": reason, "evtget_exit_code": code, "rgbget_exit_code": rgb_code,
-                        "mlxget_exit_code": thermal_code})
-            (gdir / "run.json").write_text(json.dumps(run, indent=2))
-            group = self.group
-            self.mode, self.group, self.started_mono = "off", None, None
-        self.start_live()
-        RGBREC.start_live()
-        THERMREC.start_live()
-        threading.Thread(target=write_sync, args=(gdir,), daemon=True).start()
+            errors.update(self.sensor_errors)
+            self.sensor_errors = errors
+            self.mode, self.started_mono = "recording", time.monotonic()
+            self.run = run
         return group
 
-    def watch(self):
-        """Restart the live view if evtget dies; close a recording that ended by itself."""
-        while True:
-            time.sleep(1)
-            p = self.proc
-            if p is None or p.poll() is None:
+    def stop_recording(self, reason="stop click", expected_group=None):
+        with self.lock:
+            if self.mode == "starting" and reason == "stop click":
+                raise ValueError("The recording is still starting. Try again in a moment.")
+            if self.mode != "recording" or (expected_group is not None and self.group != expected_group):
+                return None
+            group = self.group
+            self.mode = "finalizing"
+            self.finished.clear()
+            click_wall, click_mono = now_wall_ms(), time.monotonic_ns()
+            run = dict(self.run)
+            failures = dict(self.sensor_errors)
+            codes = {"evt": self.event_exit}
+            processes = {}
+            if self.event_recording:
+                processes["evt"], self.proc = self.proc, None
+                self.event_recording = False
+            for side in (RGBREC, THERMREC):
+                proc, code, error = side.take_recording()
+                codes[side.SENSOR] = code
+                if error:
+                    failures[side.SENSOR] = error
+                if proc is not None:
+                    processes[side.SENSOR] = proc
+
+        gdir = DATA / group
+        logs = {"evt": "evtget.log", "rgb": RGBREC.LOG, "thermal": THERMREC.LOG}
+        statuses = {"evt": STATUS, "rgb": RGBREC.STATUS, "thermal": THERMREC.STATUS}
+        error = ""
+        try:
+            early_exits = set()
+            deadline = time.monotonic() + RECORDER_DRAIN_SECONDS
+            for sensor, proc in processes.items():
+                try:
+                    if proc.poll() is not None:
+                        early_exits.add(sensor)
+                    else:
+                        interrupt(proc)
+                except OSError as e:
+                    failures.setdefault(sensor, "Could not interrupt %s: %s" % (sensor, e))
+            for sensor, proc in processes.items():
+                try:
+                    codes[sensor] = proc.wait(timeout=max(0, deadline - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    pass
+                except OSError as e:
+                    failures.setdefault(sensor, "Could not wait for %s: %s" % (sensor, e))
+            for sensor, proc in processes.items():
+                if proc.poll() is None:
+                    failures.setdefault(sensor, "%s recorder did not stop in time: see %s" % (sensor, logs[sensor]))
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
+                    except OSError as e:
+                        failures[sensor] += " (%s)" % e
+            deadline = time.monotonic() + 2
+            for sensor, proc in processes.items():
+                if codes[sensor] is None:
+                    try:
+                        codes[sensor] = proc.wait(timeout=max(0, deadline - time.monotonic()))
+                    except (subprocess.TimeoutExpired, OSError) as e:
+                        failures.setdefault(sensor, "Could not reap %s: %s" % (sensor, e))
+                detail = read_json(statuses[sensor]).get("error")
+                if sensor in early_exits or codes[sensor] or detail:
+                    outcome = "ended by itself" if sensor in early_exits else "stopped"
+                    failures.setdefault(sensor, "%s recorder %s (exit %s): %s" %
+                                        (sensor, outcome, codes[sensor], detail or "see " + logs[sensor]))
+                elif sensor != "evt":
+                    summary = read_json(gdir / ("%s-%s" % (sensor, group)) / "run.json")
+                    if summary.get("frames_saved") == 0:
+                        failures.setdefault(sensor, "No %s images were saved." % sensor)
+
+            run.update({"stop_click_wall_ms": click_wall, "stop_click_mono_ns": click_mono, "stop_reason": reason,
+                        "evtget_exit_code": codes["evt"], "rgbget_exit_code": codes["rgb"],
+                        "mlxget_exit_code": codes["thermal"], "sensor_errors": failures, "sync_state": "finalizing"})
+            with RUN_JSON:
+                write_json(gdir / "run.json", run)
+            if any(proc.poll() is None for proc in processes.values()):
+                raise OSError("A recorder is still exiting. Its files will be available after it stops.")
+            info = write_sync(gdir)
+            if info.get("error"):
+                raise OSError(info["note"])
+        except Exception as e:
+            error = "Could not finalize recording %s: %s" % (group, e)
+        finally:
+            with self.lock:
+                pending = [proc for proc in processes.values() if proc.poll() is None]
+                if pending:
+                    self.unreaped[group] = pending
+                if error:
+                    self.finalize_errors[group] = error
+                for side in (RGBREC, THERMREC):
+                    side.finish_recording()
+                self.sensor_errors, self.error = failures, error
+                self.event_exit, self.run = None, None
+                self.mode, self.group, self.started_mono = ("live" if self.proc else "off"), None, None
+                self.finished.set()
+        if error:
+            raise FinalizationError(group, error)
+        return group
+
+    def recover_recordings(self):
+        """Retry sync for runs interrupted by a reboot, leaving legacy completed runs alone."""
+        for gdir in groups():
+            if CLOSING.is_set():
+                break
+            run = read_json(gdir / "run.json")
+            if run.get("sync_state") not in ("recording", "finalizing"):
                 continue
-            if self.mode == "recording":
-                self.error = "recording ended by itself (exit %s): see evtget.log" % p.returncode
-                self.stop_recording(reason="evtget exited %s" % p.returncode)
-            elif self.mode == "live":
+            try:
+                run.setdefault("stop_reason", "interrupted before finalization")
+                write_json(gdir / "run.json", run)
+                write_sync(gdir)
+            except OSError as e:
+                print("Could not recover %s: %s" % (gdir.name, e), file=sys.stderr)
+
+    def watch(self):
+        while not CLOSING.wait(1):
+            with self.lock:
+                p = self.proc
+                live_exit = False
+                if p is not None and not self.switch.locked() and p.poll() is not None:
+                    self.proc = None
+                    self.event_retry = time.monotonic() + 3
+                    if self.event_recording:
+                        self.event_exit = p.returncode
+                        self.event_recording = False
+                        self.sensor_errors["evt"] = "Event recording ended (exit %s): see evtget.log" % p.returncode
+                        self.event_error = self.sensor_errors["evt"]
+                    else:
+                        if self.mode == "live":
+                            self.mode = "off"
+                        live_exit = True
+                        self.event_error = "Event camera stopped (exit %s)." % p.returncode
+                group = self.group if self.mode == "recording" else None
+                recorders_active = self.event_recording
+                exits = [self.event_exit]
+                if group:
+                    for side in (RGBREC, THERMREC):
+                        with side.lock:
+                            exits.append(side.rec_code)
+                            recorders_active = recorders_active or side.mode == "recording"
+                            if side.record_error:
+                                self.sensor_errors[side.SENSOR] = side.record_error
+                retry = self.proc is None and self.mode not in ("starting", "finalizing") and time.monotonic() >= self.event_retry
+            if live_exit:
                 why = self._why()
-                self.error = "live view stopped (exit %s)%s; restarting" % (p.returncode, ": " + why if why else "")
-                time.sleep(2)
+                if why:
+                    with self.lock:
+                        if self.proc is None and not self.switch.locked():
+                            self.event_error = why
+            elif p is not None and self.event_error and evt_status():
+                with self.lock:
+                    if self.proc is p:
+                        self.event_error = ""
+            reason = ""
+            if group:
+                try:
+                    low_disk = shutil.disk_usage(DATA).free < MIN_FREE_GB * 1e9
+                except OSError:
+                    low_disk = True
+                if LOW_STORAGE_EXIT in exits or low_disk:
+                    reason = "low storage or recording disk unavailable"
+                elif not recorders_active:
+                    reason = "all recorders stopped"
+            if reason:
+                try:
+                    self.stop_recording(reason=reason, expected_group=group)
+                except FinalizationError as e:
+                    print(e, file=sys.stderr, flush=True)
+            elif retry:
                 self.start_live()
+
+    def stop_live_for_shutdown(self):
+        with self.switch:
+            with self.lock:
+                if self.event_recording:
+                    return
+            stop_live_process(self, 5)
 
 
 class SideRecorder:
@@ -569,9 +900,11 @@ class SideRecorder:
 
     def __init__(self):
         self.lock = threading.RLock()
+        self.switch = threading.Lock()
         self.proc = None
         self.mode = "off"            # off | live | recording
         self.error = ""
+        self.record_error = ""
         self.retry_at = 0.0
         self.rec_code = None         # exit code of a recording that ended by itself
 
@@ -587,6 +920,27 @@ class SideRecorder:
     def status(self):
         return read_json(self.STATUS)
 
+    def snapshot(self, group=None):
+        with self.lock:
+            proc, mode, error, record_error = self.proc, self.mode, self.error, self.record_error
+        status = self.status() if proc is not None else {}
+        with self.lock:
+            if self.proc is not proc or self.mode != mode:
+                proc, mode, error, record_error = self.proc, self.mode, self.error, self.record_error
+                status = {}
+        if mode == "recording":
+            record_error = record_error or status.get("error") or ""
+            directory = DATA / group / ("%s-%s" % (self.SENSOR, group)) if group else None
+            if not record_error and proc is not None and proc.poll() is not None:
+                record_error = "%s recording ended (exit %s): see %s" % (self.NAME, proc.returncode, self.LOG)
+            if record_error:
+                mode, status = "off", {}
+            elif not recording_ready(self.SENSOR, status, directory):
+                mode = "starting"
+        elif proc is not None and proc.poll() is not None:
+            mode = "off"
+        return mode, record_error or status.get("error") or error, status, record_error
+
     def _spawn(self, args, log_path=None):
         log = open(log_path, "ab") if log_path else subprocess.DEVNULL
         try:
@@ -596,78 +950,112 @@ class SideRecorder:
                 log.close()
 
     def _stop_proc(self, timeout):
-        p = self.proc
-        self.proc = None
-        if p and p.poll() is None:
-            p.send_signal(signal.SIGINT)                 # the recorder finishes its files cleanly
-            try:
-                p.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                p.kill()
-                p.wait()
-        return p.returncode if p else None
+        return stop_live_process(self, timeout)
 
-    def start_live(self):
-        with self.lock:
-            if not self.available() or self.mode == "recording":
-                return
-            self._stop_proc(10)
+    def start_live(self, restart=False):
+        if REC.pending_writers() or not self.available():
+            return
+        with self.switch:
+            with self.lock:
+                if (CLOSING.is_set() or self.mode in ("recording", "finalizing")
+                        or (self.proc is not None and not restart)
+                        or (not restart and time.monotonic() < self.retry_at)):
+                    return
             try:
-                os.remove(self.STATUS)
-            except OSError:
-                pass
-            self.proc = self._spawn(["-l"])
-            self.mode = "live"
+                self._stop_proc(10)
+                Path(self.STATUS).unlink(missing_ok=True)
+                if CLOSING.is_set():
+                    return
+                proc = self._spawn(["-l"])
+                with self.lock:
+                    self.proc, self.mode = proc, "live"
+            except (OSError, ValueError, subprocess.SubprocessError) as e:
+                with self.lock:
+                    self.error = "%s live view could not start: %s" % (self.NAME, e)
+                    self.retry_at = time.monotonic() + 5
 
     def start_recording(self, gdir):
-        with self.lock:
+        with self.switch:
+            with self.lock:
+                self.rec_code, self.record_error = None, ""
             if not self.will_record():
                 return False
-            self._stop_proc(10)
-            self.proc = self._spawn(["-o", str(gdir / ("%s-%s" % (self.SENSOR, gdir.name))), "--min-free-gb", "2"], gdir / self.LOG)
-            self.mode, self.error, self.rec_code = "recording", "", None
+            try:
+                if CLOSING.is_set():
+                    raise OSError("Dashboard is shutting down.")
+                self._stop_proc(10)
+                if CLOSING.is_set():
+                    raise OSError("Dashboard is shutting down.")
+                Path(self.STATUS).unlink(missing_ok=True)
+                proc = self._spawn(["-o", str(gdir / ("%s-%s" % (self.SENSOR, gdir.name))),
+                                    "--min-free-gb", str(MIN_FREE_GB)], gdir / self.LOG)
+            except (OSError, ValueError, subprocess.SubprocessError) as e:
+                with self.lock:
+                    self.error = self.record_error = "%s recorder could not start: %s" % (self.NAME, e)
+                    self.retry_at = time.monotonic() + 5
+                return False
+            with self.lock:
+                self.proc, self.mode, self.error = proc, "recording", ""
             return True
 
-    def stop_recording(self):
+    def take_recording(self):
         with self.lock:
-            if self.mode != "recording":
-                code, self.rec_code = self.rec_code, None
-                return code
-            code = self._stop_proc(30)
-            self.mode = "off"
-            return code
+            code, error = self.rec_code, self.record_error
+            self.rec_code, self.record_error = None, ""
+            proc = None
+            if self.mode == "recording":
+                proc, self.proc = self.proc, None
+                self.mode = "finalizing"
+            return proc, code, error
 
-    def stop_all(self):
-        """The dashboard is closing: stop, and keep watch() from bringing the live view back."""
+    def finish_recording(self):
         with self.lock:
-            self.retry_at = float("inf")
+            if self.mode == "finalizing":
+                self.mode = "off"
+                self.retry_at = 0
+
+    def stop_all(self, live_only=False):
+        """The dashboard is closing: stop, and keep watch() from bringing the live view back."""
+        with self.switch:
+            with self.lock:
+                self.retry_at = float("inf")
+                if live_only and self.mode == "recording":
+                    return
             self._stop_proc(10)
-            self.mode = "off"
+            with self.lock:
+                if self.mode != "finalizing":
+                    self.mode = "off"
 
     def watch(self):
         """Bring the live view back if the recorder stops; say why if the camera is missing."""
-        while True:
-            time.sleep(1)
+        while not CLOSING.wait(1):
             with self.lock:
+                if self.switch.locked():
+                    continue
                 p = self.proc
-                if p is not None and p.poll() is None and self.mode == "live" and self.error \
-                        and self.status().get("mode") == "live":
-                    self.error = ""                      # the camera is back
-                if p is not None and p.poll() is not None:
+                exited = p is not None and p.poll() is not None
+                check_status = p is not None and (exited or (self.mode == "live" and self.error))
+            status = self.status() if check_status else {}
+            with self.lock:
+                if self.proc is not p or self.switch.locked():
+                    continue
+                if exited:
                     self.proc = None
                     missing = p.returncode == 4
-                    why = self.status().get("error") or ""
+                    why = status.get("error")
                     if self.mode == "recording":
                         self.rec_code = p.returncode
-                        self.error = "%s recording ended by itself (exit %s): %s" % (self.NAME, p.returncode, why or "see " + self.LOG)
-                    elif missing:
-                        self.error = why or "%s camera not found" % self.NAME
+                        self.record_error = "%s recording ended by itself (exit %s): %s" % (
+                            self.NAME, p.returncode, why or "see " + self.LOG)
+                        self.error = self.record_error
                     else:
-                        self.error = "%s live view stopped (exit %s); restarting" % (self.NAME, p.returncode)
+                        self.error = why or ("%s camera not found" % self.NAME if missing else
+                                             "%s live view stopped (exit %s); restarting" % (self.NAME, p.returncode))
                     self.mode = "off"
                     self.retry_at = time.monotonic() + (30 if missing else 3)
-                    continue
-                retry = self.proc is None and self.mode == "off" and self.available() and time.monotonic() >= self.retry_at
+                elif status.get("mode") == "live":
+                    self.error = ""
+                retry = self.proc is None and self.mode == "off" and time.monotonic() >= self.retry_at
             if retry:
                 self.start_live()
 
@@ -694,7 +1082,8 @@ class RgbRecorder(SideRecorder):
                 "brightness": c["rgb_brightness"], "contrast": c["rgb_contrast"],
                 "saturation": c["rgb_saturation"], "sharpness": c["rgb_sharpness"],
                 "object_detection": None if c["rgb_detect"] == "off" else {
-                    "model": c["rgb_detect"], "min_score": c["rgb_detect_min"], "max_objects_per_image": c["rgb_detect_max"]}}
+                    "model": c["rgb_detect"], "min_score": c["rgb_detect_min"], "max_objects_per_image": c["rgb_detect_max"],
+                    "save_annotated": c["rgb_detect_annotated"]}}
 
     def command(self):
         c = CFG.get()
@@ -711,6 +1100,8 @@ class RgbRecorder(SideRecorder):
         if c["rgb_detect"] != "off":
             cmd += ["--detect", c["rgb_detect"] if c["rgb_detect"] == "fake" else str(DETECT_DIR / c["rgb_detect"]),
                     "--detect-min=%g" % c["rgb_detect_min"], "--detect-max=%d" % c["rgb_detect_max"]]
+            if c["rgb_detect_annotated"]:
+                cmd += ["--save-annotated"]
         return cmd + ["--preview", RGB_PREVIEW, "--preview-fps", str(c["rgb_view_fps"]), "--status", RGB_STATUS] + shlex.split(RGB_ARGS)
 
 
@@ -719,7 +1110,7 @@ class ThermalRecorder(SideRecorder):
     SENSOR, NAME, LOG, STATUS, WANT = "thermal", "Thermal", "mlxget.log", THERMAL_STATUS, "record_thermal"
 
     def available(self):
-        return THERMAL and os.path.exists(MLXGET)
+        return THERMAL and bool(shutil.which(MLXGET))
 
     def settings(self):
         c = CFG.get()
@@ -958,20 +1349,34 @@ def system_status():
         temp = int(Path("/sys/class/thermal/thermal_zone0/temp").read_text()) / 1000
     except (OSError, ValueError):
         pass
-    du = shutil.disk_usage(DATA if DATA.exists() else HOME)
+    try:
+        free = round(shutil.disk_usage(DATA).free / 1e9, 1)
+    except OSError:
+        free = None
     ssid = ""
-    for line in read_cmd(["nmcli", "-t", "-f", "active,ssid", "dev", "wifi"]).splitlines():
+    for line in read_cmd(["nmcli", "-t", "-f", "active,ssid", "dev", "wifi", "list", "--rescan", "no"]).splitlines():
         if line.startswith("yes:"):
             ssid = line[4:]
     ips = read_cmd(["hostname", "-I"]).split()
-    return {"temp_c": temp, "disk_free_gb": round(du.free / 1e9, 1), "wifi": ssid, "ip": ips[0] if ips else ""}
+    return {"temp_c": temp, "disk_free_gb": free, "wifi": ssid, "ip": ips[0] if ips else ""}
+
+
+STATUS_LOCK = threading.Lock()
+STATUS_READINGS = (0, {}, {})
+
+
+def device_readings():
+    global STATUS_READINGS
+    with STATUS_LOCK:
+        stamp, power, system = STATUS_READINGS
+        if not stamp or time.monotonic() - stamp >= 5:
+            power, system = power_status(), system_status()
+            STATUS_READINGS = time.monotonic(), power, system
+        return power, system
 
 
 def evt_status():
-    try:
-        return json.loads(Path(STATUS).read_text())
-    except (OSError, ValueError):
-        return {}
+    return read_json(STATUS)
 
 
 def read_json(path):
@@ -980,6 +1385,24 @@ def read_json(path):
         return v if isinstance(v, dict) else {}
     except (OSError, ValueError):
         return {}
+
+
+def recording_ready(sensor, status, directory=None):
+    if sensor == "evt":
+        if status.get("recording") is True or (status.get("recording") is None and "events_per_s" in status):
+            return True
+        if directory is not None:
+            with contextlib.suppress(OSError):
+                return (directory / "events.raw").stat().st_size > 0
+    else:
+        if status.get("mode") == "recording":
+            return True
+        if directory is not None:
+            pattern = pisync.RGB_RE if sensor == "rgb" else pisync.THERMAL_RE
+            with contextlib.suppress(OSError):
+                with os.scandir(directory) as entries:
+                    return any(pattern.fullmatch(f.name) and f.is_file() and f.stat().st_size > 0 for f in entries)
+    return False
 
 
 def dir_stats(d):
@@ -994,37 +1417,81 @@ def dir_stats(d):
 
 
 def groups():
-    return sorted((g for g in DATA.glob("g*") if g.is_dir()), reverse=True) if DATA.exists() else []
+    valid = (g for g in DATA.glob("g*") if re.fullmatch(r"g[0-9T]+Z?", g.name) and g.is_dir())
+    return sorted(valid, key=lambda g: (recording_order(g), g.name), reverse=True)
+
+
+def recording_order(group):
+    order = read_json(group / "run.json").get("recording_order")
+    return order if type(order) is int else 0
 
 
 def recordings():
     """One row per sensor folder (evt-, rgb-, thermal-, sync-<group>), newest recording first."""
     out = []
     for g in groups():
+        with REC.lock:
+            active = REC.mode in ("starting", "recording") and REC.group == g.name
+            finalizing = (REC.mode == "finalizing" and REC.group == g.name
+                          or g.name in REC.unreaped and REC.busy(g.name))
+            active_errors = dict(REC.sensor_errors) if active else {}
+            event_recording = active and REC.event_recording
+            finalization_error = REC.finalize_errors.get(g.name)
         run = read_json(g / "run.json")
-        active = REC.mode == "recording" and REC.group == g.name
+        errors = active_errors if active else run.get("sensor_errors") or {}
+        session_note = finalization_error or (run.get("sync") or {}).get("note", "")
+        if not session_note and not active and not finalizing and run.get("sync_state") in ("recording", "finalizing"):
+            session_note = "Finalization was interrupted; download contains the available files."
         start, stop = run.get("start_click_wall_ms"), run.get("stop_click_wall_ms")
-        base = {"group": g.name, "label": run.get("name") or "", "started_ms": start, "finished_ms": stop}
-        clicks_s = (stop - start) / 1000 if start and stop else None
+        base = {"group": g.name, "label": run.get("name") or "", "started_ms": start, "finished_ms": stop,
+                 "session_state": "recording" if active else "finalizing" if finalizing else "finished",
+                 "session_note": session_note}
+        start_mono, stop_mono = run.get("start_click_mono_ns"), run.get("stop_click_mono_ns")
+        clicks_s = (stop_mono - start_mono) / 1e9 if start_mono and stop_mono else (stop - start) / 1000 if start and stop else None
         for sensor, side in (("evt", None), ("rgb", RGBREC), ("thermal", THERMREC)):
+            q = {}
+            sensor_error = errors.get(sensor)
+            if active and side:
+                mode, _, q, record_error = side.snapshot()
+                sensor_error = sensor_error or record_error
+                if mode != "recording":
+                    q = {}
+            elif event_recording:
+                q = evt_status()
             d = pisync.sensor_dir(g, sensor)
             if d is None:
+                if sensor_error or sensor in (run.get("requested_sensors") or []):
+                    state = "failed" if sensor_error else "finalizing" if finalizing else "starting" if active else "failed"
+                    out.append(dict(base, name="%s-%s" % (sensor, g.name), state=state, note=sensor_error or ""))
                 continue
             r = read_json(d / "run.json")
             if side and r.get("frames_saved") is not None:      # thousands of images: don't walk them
                 files, size = r["frames_saved"] + 2, (r.get("mb_written") or 0) * 1e6
+                if sensor == "rgb":
+                    annotations = r.get("annotations") or {}
+                    files += bool(r.get("detection")) + (annotations.get("saved") or 0) + bool(annotations.get("index"))
                 dropped = r.get("frames_dropped_queue_full") or 0
             elif side and active:
-                q = side.status()
                 files, size, dropped = q.get("saved"), (q.get("mb_written") or 0) * 1e6, q.get("dropped") or 0
             else:
                 files, size = dir_stats(d)
                 dropped = (r.get("buffers_dropped_by_driver") or 0) + (r.get("buffers_dropped_queue_full") or 0)
-            state = "recording" if active else ("done" if r else "stopped early (no summary)")
+            if sensor_error:
+                state = "failed"
+            elif finalizing:
+                state = "finalizing"
+            elif active:
+                state = "recording" if recording_ready(sensor, q, d) else "starting"
+                if state == "starting":
+                    files = size = None
+            else:
+                state = ("done" if r and run.get("sync_state") not in ("recording", "finalizing")
+                         else "stopped early (no summary)")
             if dropped:
                 state += ", %d dropped" % dropped
             out.append(dict(base, name="%s-%s" % (sensor, g.name), duration_s=r.get("duration_s") or clicks_s,
-                            files=files, size_mb=round(size / 1e6, 1), state=state))
+                             files=files, size_mb=round(size / 1e6, 1) if size is not None else None,
+                             state=state, note=sensor_error or ""))
         sync = run.get("sync") or {}
         if sync.get("written"):
             n, size = dir_stats(g / ("sync-" + g.name))
@@ -1035,155 +1502,239 @@ def recordings():
 
 # ---------------------------------------------------------------- web
 PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#f8f6f1">
 <title>DalilSENSE Pi recorder</title>
 <style>
-/* same layout as the Jetson's "Wearable sensor recorder" page. Only four colours, nothing in between (no tints,
-   no opacity): white #ffffff (background), gray #4d4d4d (all text, lines), green #377e22 (Start, live, links),
-   red #de1a1a (Stop, recording, warnings). Text contrast on white (WCAG 2.2): gray 8.5:1 (AAA), green 5.0:1 and
-   red 4.9:1 (AA), white on green 5.0:1 and on red 4.9:1 (AA). Colour never carries a state alone: each state is
-   also written. Text levels differ by size and weight, not by lighter grays (which would lose contrast). Lines and fills are
-   quiet, Notion-like: the palette gray made transparent (--line, --fill), never a new hue, and never under text
-   so far that it drops below 4.5:1 (tags: green 4.6:1, red 4.5:1, gray 7.7:1).
-   Fonts installed on the device only (Avenir Next on Apple devices), works offline */
-body{font-family:"Avenir Next",Avenir,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Ubuntu,"Helvetica Neue",Arial,sans-serif;
- max-width:1100px;margin:0 auto;padding:0 1em 2em;color:#4d4d4d;line-height:1.5;background:#fff;
- --line:rgba(77,77,77,.12);--line-strong:rgba(77,77,77,.3);--fill:rgba(77,77,77,.04);--fill-hover:rgba(77,77,77,.07)}
-:focus-visible{outline:2px solid #377e22;outline-offset:2px}
-a{color:#377e22;text-underline-offset:2px}
-input[type=checkbox]{accent-color:#377e22}
-[hidden]{display:none!important}
-h2{font-size:1.3em;font-weight:650;letter-spacing:-.01em;line-height:1.25;margin:1.8em 0 .55em;color:#4d4d4d}
-.topbar+h2{margin-top:.7em}
-h3{font-size:.95em;color:#4d4d4d;font-weight:600;margin:1em 0 .3em}
-section{margin-bottom:1.5em}
-label{display:inline-flex;gap:.4em;align-items:center}
-input,select,button{font:inherit;padding:.25em .5em;border-radius:6px}
-input,select{border:1px solid var(--line-strong);background:#fff;color:#4d4d4d}
-button{cursor:pointer}
-button[disabled],#btn-start[disabled],#btn-stop[disabled]{background:var(--fill-hover);color:#4d4d4d;cursor:not-allowed}
-code,#sessions td:first-child{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.9em}
-.topbar{position:sticky;top:0;z-index:10;display:flex;align-items:center;justify-content:space-between;gap:.5em 1em;
- flex-wrap:wrap;margin:0 -1em 1em;padding:.8em 1em .7em;background:#fff;border-bottom:1px solid var(--line)}
-.topbar h1{font-size:1.15em;margin:0;white-space:nowrap;font-weight:500;color:#4d4d4d}
-.brand{display:flex;align-items:center;gap:.8em}
-.brand-logo{display:block;height:40px;width:auto}
-.brand h1{border-left:1px solid var(--line);padding-left:.8em}
-.pills{display:flex;align-items:center;gap:.4em .6em;flex-wrap:wrap;justify-content:flex-end}
-.pill{display:inline-flex;align-items:center;height:2.1em;font-weight:600;font-size:.82em;line-height:1;padding:0 .75em;border:0;border-radius:4px;
- text-box:trim-both cap alphabetic;   /* centre the letters themselves, not the font's line box (Avenir sits high) */
- background:rgba(77,77,77,.06);color:#4d4d4d;white-space:nowrap}
-.pill.rec{color:#fff;background:#de1a1a}
-.pill.live{color:#377e22;background:rgba(55,126,34,.07)}
-.pill.warn{color:#de1a1a;background:rgba(222,26,26,.05)}
-/* the recorder's state: first, larger, with a dot, so it is found before anything else */
-#p-state{gap:.45em;font-size:.95em;padding:0 .8em;margin-right:.4em;font-variant-numeric:tabular-nums}
-/* Wi-Fi, power and temperature: light green while all is well (a warning turns them red) */
-#p-wifi:not(.warn):not(.rec),#p-power:not(.warn):not(.rec),#p-temp:not(.warn):not(.rec){background:rgba(55,126,34,.1)}
-#p-state::before{content:"";width:.55em;height:.55em;border-radius:50%;background:currentColor;flex:none}
-@media(max-width:640px){.topbar{padding:.6em 1em .55em}.brand{width:100%}.brand-logo{height:32px}.topbar h1{font-size:1.05em}
- .pills{width:100%;justify-content:flex-start}.pill{font-size:.78em;padding:.3em .7em}}
-.intro{color:#4d4d4d;margin:0 0 1.2em;font-size:.92em}
-.muted{color:#4d4d4d}
-#control-bar{padding:.7em .9em;background:var(--fill);border:1px solid var(--line);border-radius:8px}
-.step{font-weight:500;color:#4d4d4d;margin:-.25em 0 .6em}
-.control-row{display:flex;flex-wrap:wrap;gap:.8em;align-items:center}
-.svc-toggle{font-weight:bold;color:#4d4d4d}
-#btn-start,#btn-stop{min-height:44px;padding:0 1.3em;font-weight:600}
-#btn-start{background:#377e22;color:#fff;border:0}
-#btn-stop{background:#de1a1a;color:#fff;border:0}
-#banner{color:#de1a1a;font-weight:600;padding:.5em .7em;border-radius:6px;margin:.6em 0 0;background:rgba(222,26,26,.05)}
-.feeds{display:grid;grid-template-columns:3fr 4fr;gap:.8em;align-items:start}   /* 1:1 next to 4:3 = the same height */
-.feeds:has(#card-rgb[hidden]){grid-template-columns:minmax(0,560px)}
-@media(max-width:640px){.feeds{grid-template-columns:1fr}}
-.feed-card{margin:0;padding:.6em;background:var(--fill);border:1px solid var(--line);border-radius:8px}
-.feed-card figcaption{display:flex;justify-content:space-between;align-items:center;gap:.5em;font-weight:600;font-size:.95em;color:#4d4d4d;margin-bottom:.5em}
-.feed-card img,.feed-card canvas{display:block;width:100%;border-radius:6px;background:var(--fill-hover)}
-#feed-evt{aspect-ratio:1;image-rendering:pixelated}
-#feed-rgb{aspect-ratio:4/3}
-#card-thermal{grid-column:1/-1}
-#card-thermal>div{max-width:736px;margin:0 auto}      /* the three pictures and, under each, its camera's name */
-#feed-thermal{background:none!important}
-#cams-thermal{display:grid;grid-auto-flow:column;grid-auto-columns:1fr;gap:8px;margin:.4em 0 0;padding:0;list-style:none;font-size:.85em;text-align:center}
-#cams-thermal strong{display:block;font-weight:600}#cams-thermal .gone{color:#de1a1a;font-weight:600}
-.feed-note{font-size:.85em;color:#4d4d4d;margin:.4em 0 0;min-height:1.3em}
-.st{font-size:.85em;font-weight:600;padding:.2em .6em;border-radius:4px;color:#4d4d4d;background:rgba(77,77,77,.07)}
-.st.running{color:#fff;background:#de1a1a}.st.live{color:#377e22;background:linear-gradient(rgba(55,126,34,.07),rgba(55,126,34,.07)) #fff}   /* tint over white, not over the card, so it stays above 4.5:1 */
-.feed-placeholder{color:#4d4d4d;margin:0;padding:2.5em .5em;text-align:center;background:var(--fill-hover);border-radius:6px}
-/* the settings decide what the next recording saves, so they sit in the Record box, under the sensors */
-#sensor-settings{margin-top:.7em;padding-top:.6em;border-top:1px solid var(--line)}
-#sensor-settings>summary{cursor:pointer;color:#4d4d4d;min-height:28px;display:list-item}
-#sensor-settings>:last-child{margin-bottom:0}
-.svc-config{display:flex;flex-wrap:wrap;gap:.6em 1em;align-items:center;color:#4d4d4d;margin-top:.2em}
-.fields{display:grid;grid-template-columns:repeat(auto-fill,minmax(15.5em,1fr));gap:.45em 1.2em;align-items:end;color:#4d4d4d;margin-top:.2em}
-.fields h4{grid-column:1/-1;margin:.6em 0 0;font-size:.86em;font-weight:600;color:#4d4d4d}
-.fld{display:flex;flex-direction:column;align-items:stretch;gap:.15em;font-size:.9em}
-.fld>span::after{content:"";display:inline-block;width:.5em;height:.5em;margin-left:.4em;border-radius:50%}
-.fld.chg>span::after{background:#377e22}      /* not at its default; the hint above says what the dot means */
-.fld.chg>span{font-weight:600}
-.fld input,.fld select{width:100%;box-sizing:border-box;min-height:32px}
-.fld.chk{flex-direction:row;align-items:center;gap:.4em;min-height:32px}
-.fld.chk input{width:auto;min-height:0}
-.set-row{margin:.6em 0 0;display:flex;flex-wrap:wrap;gap:.4em .8em;align-items:center;font-size:.9em}
-.reset{background:#fff;color:#4d4d4d;border:1px solid var(--line-strong);min-height:32px}
-.hint{font-size:.85em;color:#4d4d4d;margin:.3em 0 0}
-/* recordings table, Notion-like: white sheet, faint grid, header on a light gray band, a firmer line between runs */
-table{border-collapse:separate;border-spacing:0;width:100%;background:#fff;border:1px solid var(--line);border-radius:8px;overflow:hidden}
-th,td{padding:.5em .6em;text-align:left;vertical-align:middle}
-#sessions{font-size:.92em}
-th+th,td+td{border-left:1px solid var(--line)}
-thead th{background:rgba(77,77,77,.06);color:#4d4d4d;font-weight:600;font-size:.86em}
-tbody td{border-top:1px solid var(--line)}
-tbody tr.run td{border-top-color:rgba(77,77,77,.28)}   /* a run = its evt, rgb, thermal and sync rows */
-tbody tr:hover td{background:var(--fill)}
-#sessions .num{text-align:right}
-#sessions .rec-name{font-family:"Avenir Next",Avenir,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;font-size:1.1em;font-weight:600}
-.table-wrap{overflow-x:auto;border-radius:8px}#sessions td{white-space:nowrap}
-.tag{display:inline-flex;align-items:center;height:1.75em;padding:0 .55em;border-radius:4px;font-size:.86em;font-weight:600;line-height:1;
- text-box:trim-both cap alphabetic;color:#4d4d4d;background:linear-gradient(rgba(77,77,77,.07),rgba(77,77,77,.07)) #fff}
-/* tints painted over white, not over the row, so the letters stay above 4.5:1 also when a row is hovered */
-.tag.ok{color:#377e22;background:linear-gradient(rgba(55,126,34,.07),rgba(55,126,34,.07)) #fff}
-.tag.warn{color:#de1a1a;background:linear-gradient(rgba(222,26,26,.05),rgba(222,26,26,.05)) #fff}
-.tag.rec{color:#fff;background:#de1a1a}
-.sessions-bar{margin:.3em 0 .6em}
-.dl-latest{display:inline-block;background:#377e22;color:#fff;border:0;padding:.3em .8em;border-radius:6px;
- text-decoration:none;font-size:.9em}
-.dl-latest:hover{background:#4d4d4d}
-.partners{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:1.2em 2em;margin-top:2.5em;
- padding:1.4em .2em;border-top:1px solid var(--line);border-bottom:1px solid var(--line)}
-.partners img{display:block;height:30px;width:auto;max-width:100%}
-.partners .logo-cs{height:48px}.partners .logo-s3d{height:38px}   /* same visual size: the logos have different shapes */
-@media(max-width:640px){.partners{justify-content:center}.partners img{height:24px}.partners .logo-cs{height:40px}.partners .logo-s3d{height:30px}}
+:root {
+ color-scheme: light;
+ --paper: #f8f6f1;
+ --field: #fffdf9;
+ --ink: #1d1c1a;
+ --muted: #625f57;
+ --rule: #d6d2c9;
+ --line: #827e74;
+ --green: #1f4a3a;
+ --red: #8e2a1f;
+ --gutter: 1rem;
+ --tap: 2.75rem;
+ background: var(--paper);
+ -webkit-text-size-adjust: 100%;
+}
+*, *::before, *::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body {
+ max-width: 68rem;
+ margin: 0 auto;
+ padding: 0 calc(var(--gutter) + env(safe-area-inset-right, 0px)) 0
+  calc(var(--gutter) + env(safe-area-inset-left, 0px));
+ color: var(--ink);
+ font: 1rem/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+ overflow-wrap: break-word;
+}
+a { color: var(--green); text-underline-offset: .2em; }
+button, a, summary, .svc-toggle { touch-action: manipulation; }
+:focus-visible { outline: 3px solid var(--ink); outline-offset: 3px; }
+img, canvas { display: block; max-width: 100%; }
+p { margin: 0; }
+h1, h2, h3 { margin: 0; line-height: 1.2; }
+h1 { font: 600 1.65rem/1.2 Georgia, serif; }
+h2 { font-size: 1.2rem; font-weight: 650; }
+h3 { font-size: 1rem; }
+code { overflow-wrap: anywhere; }
+.muted { color: var(--muted); }
+.masthead {
+ display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;
+ gap: .25rem 1rem; padding: calc(.75rem + env(safe-area-inset-top, 0px)) 0 .75rem;
+ border-bottom: 2px solid var(--ink);
+}
+.masthead a, .dl-latest { display: inline-flex; align-items: center; min-height: var(--tap); font-size: .9375rem; }
+main > section { margin-top: 2rem; }
+#control-bar { margin-top: 1.25rem; }
+.status-line {
+ display: flex; align-items: baseline; flex-wrap: wrap; gap: .25rem .75rem;
+ margin-top: .4rem; color: var(--muted); font-size: .9375rem;
+}
+#p-state { display: inline-flex; align-items: center; gap: .45rem; }
+#p-state::before {
+ content: ""; flex: none; width: .5rem; height: .5rem;
+ border-radius: 50%; background: var(--green);
+}
+#p-state.rec, #p-state.warn, #rec-time { color: var(--red); }
+#p-state.rec::before, #p-state.warn::before { background: currentColor; }
+#rec-time { font-variant-numeric: tabular-nums; }
+#rec-time:empty { display: none; }
+.step { margin: .5rem 0; color: var(--muted); }
+.control-row { display: flex; flex-direction: column; gap: .5rem; margin-top: .75rem; }
+.sensors { min-width: 0; margin: 0; padding: 0; border: 0; }
+.sensors legend { padding: 0; color: var(--muted); font-size: .875rem; }
+.sensor-options { display: flex; flex-wrap: wrap; gap: 0 1rem; }
+.svc-toggle, .fld.chk { display: inline-flex; align-items: center; gap: .5rem; min-height: var(--tap); }
+.svc-toggle { cursor: pointer; }
+input[type=checkbox] { flex: none; width: 1.125rem; height: 1.125rem; margin: 0; accent-color: var(--green); }
+button {
+ min-height: var(--tap); padding: .5rem .9rem; border: 1px solid var(--line);
+ border-radius: 4px; background: var(--field); color: var(--ink); font: inherit; cursor: pointer;
+}
+button:disabled { color: var(--muted); cursor: not-allowed; }
+button:not(:disabled):active { filter: brightness(.9); }
+#btn-start, #btn-stop {
+ width: 100%; min-height: 3rem; padding: .65rem 1.3rem; border-color: transparent;
+ color: #fff; font-weight: 650;
+}
+#btn-start { background: var(--green); }
+#btn-stop { background: var(--red); }
+#btn-start:disabled, #btn-stop:disabled { background: #e6e2da; color: var(--muted); }
+#banner {
+ margin-top: .75rem; padding: .65rem .75rem; border-left: 3px solid var(--red);
+ background: #f5e8e4; color: #6e1f17; overflow-wrap: anywhere;
+}
+.disclosures { margin-top: 1rem; border-top: 1px solid var(--rule); }
+.disclosures > details { border-bottom: 1px solid var(--rule); }
+.disclosures > details[open] { padding-bottom: 1rem; }
+summary { min-height: var(--tap); padding: .65rem 0; cursor: pointer; }
+.disclosures summary { font-weight: 600; }
+.hint { max-width: 68ch; margin: .5rem 0; color: var(--muted); font-size: .9375rem; }
+#sensor-settings h3 { margin-top: 1.25rem; padding-top: .75rem; border-top: 1px solid var(--rule); }
+.fields {
+ display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
+ align-items: end; gap: .75rem 1.25rem; margin: .75rem 0;
+}
+.fields h4 { grid-column: 1/-1; margin: .5rem 0 0; font-size: .875rem; }
+.fld { display: flex; flex-direction: column; gap: .25rem; min-width: 0; font-size: .9375rem; }
+.fld.chk { flex-direction: row; }
+.fld.chg > span { font-weight: 650; }
+.fld.chg > span::after {
+ content: ""; display: inline-block; width: .4rem; height: .4rem;
+ margin-left: .35rem; border-radius: 50%; background: var(--green);
+}
+.fld input:not([type=checkbox]), .fld select {
+ width: 100%; min-height: var(--tap); min-width: 0; padding: .5rem;
+ border: 1px solid var(--line); border-radius: 4px; background: var(--field); color: var(--ink); font: 1rem system-ui, sans-serif;
+}
+.fld :is(input, select):disabled { opacity: .65; }
+.set-row { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem 1rem; margin: .75rem 0; }
+.diag-list {
+ display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr)); gap: .5rem 1.5rem;
+ color: var(--muted); overflow-wrap: anywhere; font-size: .9375rem; font-variant-numeric: tabular-nums;
+}
+.diag-list .rec { color: var(--red); }
+.section-head {
+ display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between;
+ gap: .25rem 1rem; padding: .75rem 0; border-top: 1px solid var(--ink);
+}
+.feeds { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1.25rem; }
+.feed-card { min-width: 0; margin: 0; }
+.feed-card figcaption {
+ display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap;
+ gap: .125rem .75rem; margin-bottom: .45rem; font-weight: 600;
+}
+.feed-card :is(img, canvas) { width: 100%; height: auto; background: #262522; object-fit: contain; }
+#feed-evt { aspect-ratio: 1; image-rendering: pixelated; }
+#feed-rgb { aspect-ratio: 4/3; }
+#feed-thermal { max-height: 22rem; }
+#card-thermal > div { max-width: 46rem; }
+#cams-thermal {
+ display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: .25rem;
+ padding: 0; margin: .35rem 0 0; list-style: none; text-align: center; color: var(--muted);
+ font-size: .8125rem; font-variant-numeric: tabular-nums;
+}
+#cams-thermal strong { display: block; color: var(--ink); }
+#cams-thermal .gone, .st.running { color: var(--red); }
+.st, .feed-note { color: var(--muted); font-size: .875rem; font-weight: 400; }
+.st.live { color: var(--green); }
+.feed-note { margin-top: .35rem; }
+.feed-note:empty { display: none; }
+.feed-placeholder { padding: 1.5rem .75rem; background: #ede9e1; color: var(--muted); text-align: center; }
+.session-list { border-top: 1px solid var(--rule); }
+.session-list:empty { display: none; }
+.session { padding: .9rem 0 .35rem; border-bottom: 1px solid var(--rule); }
+.session-main { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .35rem .75rem; }
+.session-main > :first-child { min-width: 0; }
+.session-title { font-size: 1.0625rem; overflow-wrap: anywhere; }
+.session-meta, .stream-row {
+ display: flex; flex-wrap: wrap; align-items: baseline; gap: .2rem .65rem;
+ color: var(--muted); font-size: .875rem; font-variant-numeric: tabular-nums;
+}
+.session-meta { margin-top: .2rem; }
+.session-action:empty { display: none; }
+.session-action a {
+ display: inline-flex; align-items: center; min-height: var(--tap); padding: .35rem .7rem;
+ border: 1px solid var(--green); border-radius: 4px; text-decoration: none; font-weight: 600;
+}
+.session-details { color: var(--muted); font-size: .9375rem; }
+.stream-list { padding-left: .75rem; border-left: 2px solid var(--rule); }
+.stream-row { padding: .4rem 0; }
+.stream-row strong { color: var(--ink); }
+.stream-row + .stream-row { border-top: 1px solid var(--rule); }
+.session-links { display: flex; align-items: center; flex-wrap: wrap; gap: .25rem 1rem; }
+.session-links a { display: inline-flex; align-items: center; min-height: var(--tap); }
+.rename { padding: .4rem .25rem; border-color: transparent; background: transparent; color: var(--green); text-decoration: underline; }
+.tag { color: var(--muted); font-weight: 600; }
+.tag.ok { color: var(--green); }
+.tag.rec, .tag.warn { color: var(--red); }
+#sessions-empty { padding: .5rem 0 1rem; }
+.partners {
+ display: flex; flex-wrap: wrap; align-items: center; gap: 1rem 1.75rem;
+ margin-top: 2.5rem; padding: 1.25rem 0 calc(1.25rem + env(safe-area-inset-bottom, 0px));
+ border-top: 1px solid var(--rule);
+}
+.partners img { width: auto; height: auto; max-width: 8rem; max-height: 1.9rem; object-fit: contain; }
+@media (hover: hover) and (pointer: fine) {
+ a:hover { text-decoration-thickness: 2px; }
+ #btn-start:not(:disabled):hover, #btn-stop:not(:disabled):hover { filter: brightness(.88); }
+}
+@media (min-width: 40rem) {
+ :root { --gutter: 1.5rem; }
+ .control-row { flex-direction: row; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: .75rem 1.5rem; }
+ .sensor-options { gap: 0 1.5rem; }
+ #btn-start, #btn-stop { min-width: 12rem; width: auto; }
+ .feeds { grid-template-columns: minmax(0, 3fr) minmax(0, 4fr); gap: 1.5rem; }
+ #card-thermal { grid-column: 1/-1; }
+ .feeds:has(#card-rgb[hidden]) #card-thermal { grid-column: auto; }
+}
+@media (min-width: 64rem) {
+ :root { --gutter: 2rem; }
+ main > section { margin-top: 2.5rem; }
+}
 </style></head><body>
-<header class="topbar"><div class="brand"><img class="brand-logo" src="/logos/impactlab.png" alt="ImpactLab" width="158" height="40"><h1>DalilSENSE Pi recorder</h1></div>
-<div class="pills">
-<div id="p-state" class="pill" role="status">Checking cameras&hellip;</div>
-<div id="p-wifi" class="pill" title="Wi-Fi network the Pi is on, and its address there">Wi-Fi: checking&hellip;</div>
-<div id="p-power" class="pill" title="Power supply: under-voltage warnings and input voltage">Power: checking&hellip;</div>
-<div id="p-temp" class="pill" title="Processor temperature">&hellip;</div>
-<div id="p-disk" class="pill" title="Free space for recordings">&hellip;</div>
-</div></header>
+<header class="masthead">
+<h1>DalilSENSE</h1>
+<a href="#recordings">Recordings</a>
+</header>
 
-<h2>Record</h2>
-<p class="step" id="step">Choose sensors, then press Start recording</p>
-<section id="control-bar">
-<div class="control-row">
-<label class="svc-toggle" title="The event camera is always recorded"><input type="checkbox" checked disabled> Event camera</label>
-<label class="svc-toggle" id="rgb-toggle" hidden><input type="checkbox" id="sel-rgb"> RGB camera</label>
-<label class="svc-toggle" id="thermal-toggle" hidden><input type="checkbox" id="sel-thermal"> Thermal cameras</label>
-<button id="btn-start" type="button">Start recording</button>
-<button id="btn-stop" type="button" disabled hidden>Stop recording</button>
-<span id="rec-time" class="muted"></span>
+<main>
+<section id="control-bar" aria-labelledby="record-heading">
+<h2 id="record-heading">Record</h2>
+<div class="status-line">
+<span id="p-state" role="status">Connecting&hellip;</span>
+<span id="rec-time" role="timer"></span>
 </div>
-<p id="banner" hidden></p>
+<p class="step" id="step" hidden></p>
+<div class="control-row">
+<fieldset class="sensors">
+<legend>Sensors to record</legend>
+<div class="sensor-options">
+<label class="svc-toggle"><input type="checkbox" id="sel-evt" aria-label="Event camera" checked disabled> Event</label>
+<label class="svc-toggle" id="rgb-toggle" hidden><input type="checkbox" id="sel-rgb" aria-label="RGB camera"> RGB</label>
+<label class="svc-toggle" id="thermal-toggle" hidden><input type="checkbox" id="sel-thermal" aria-label="Thermal cameras"> Thermal</label>
+</div>
+</fieldset>
+<div class="actions">
+<button id="btn-start" type="button" disabled>Start recording</button>
+<button id="btn-stop" type="button" disabled hidden>Stop recording</button>
+</div>
+</div>
+<p id="banner" role="alert" hidden></p>
+<div class="disclosures">
 <details id="sensor-settings">
-<summary id="set-summary">Show settings</summary>
-<p class="hint">A change is kept on the Pi, shows in the live view within a few seconds (that camera's view restarts) and is used by the next recording, which saves it in its <code>run.json</code>. Settings cannot be changed while recording. A dot marks a setting that is not at its default.</p>
+<summary id="set-summary">Camera settings</summary>
+<p class="hint">Settings are saved to the Pi for the next recording. A dot marks a change from the default.</p>
 <div id="rgb-settings" hidden>
 <h3>RGB camera</h3>
 <form id="f-rgb" class="fields" onsubmit="return false"></form>
 <p class="set-row"><button type="button" id="reset-rgb" class="reset">RGB camera back to defaults</button> <span id="msg-rgb" class="muted" role="status"></span></p>
-<p class="hint" id="detect-hint">Object detection runs on the camera's own chip and finds everyday things (person, car, chair, bottle and so on). The Pi only reads the short list of objects, so it adds almost no work or heat to the Pi. The boxes are drawn here in the page; saved images stay clean, and the objects of each saved image go to <code>detections.csv</code>. The camera loads the model each time its view starts, which takes longer than a normal start.</p>
+<p class="hint" id="detect-hint">Detection runs on the camera. Clean RGB images are always saved when recording RGB. With “Save annotated frames” on, the download also includes matching copies with boxes under <code>annotated/</code>. Exact-frame detections are listed in <code>detections.csv</code>.</p>
 <p class="hint">"Live view pictures per second" (here and under the event camera) only changes what this page shows, not what is saved: a lower number sends less data over Wi-Fi, which helps where the signal is weak.</p>
 <p class="hint">The camera itself always runs at about 30 frames per second; "images saved per second" sets how many of them are saved (1 to 30). Manual exposure fixes the exposure time and the gain: a short time gives less blur while walking, more gain gives a brighter and noisier picture. The exposure time cannot be longer than one camera frame.</p>
 </div>
@@ -1200,10 +1751,23 @@ tbody tr:hover td{background:var(--fill)}
 <p class="hint">Biases are the sensor's own tuning numbers (ranges from <span id="limits-from">&hellip;</span>). Raising <code>bias_diff_on</code> or <code>bias_diff_off</code> needs a larger brightness change for an event (fewer events, less noise); raising <code>bias_refr</code> changes how soon a pixel can fire again; <code>bias_hpf</code> and <code>bias_fo</code> filter slow drift and fast noise; <code>bias_diff</code> is the reference level and is normally left alone. Keep one set of biases for a whole study. A region of interest makes the camera report only the events inside (or outside) one window. The data format changes the files: use EVT3 unless the software reading them needs another.</p>
 <p class="hint">The event camera has no frames per second: it reports every brightness change as it happens, up to <span id="erc">&hellip;</span> events per second. After each recording, <code>sync.csv</code> lists for every RGB image the event data (and the thermal images) recorded at that moment.</p>
 </details>
+<details id="diagnostics">
+<summary>Device status</summary>
+<div class="diag-list">
+<div id="p-wifi">Wi-Fi: checking&hellip;</div>
+<div id="p-power">Power: checking&hellip;</div>
+<div id="p-temp"></div>
+<div id="p-disk"></div>
+<div id="p-previews" hidden></div>
+<div id="p-capture" hidden></div>
+<div id="p-rgb-notes" hidden></div>
+</div>
+</details>
+</div>
 </section>
 
-<section id="live-views">
-<h2>Live view</h2>
+<section id="live-views" aria-labelledby="live-heading">
+<div class="section-head"><h2 id="live-heading">Live view</h2></div>
 <div class="feeds">
 <figure class="feed-card">
 <figcaption>Event camera <span id="st-evt" class="st">&hellip;</span></figcaption>
@@ -1226,40 +1790,48 @@ tbody tr:hover td{background:var(--fill)}
 </div>
 </section>
 
-<section>
-<h2>Recordings</h2>
-<p class="intro">Each sensor's data from one Start is stored as its own row (evt-&hellip;, rgb-&hellip;, thermal-&hellip;, sync-&hellip;); rows from the same Start share the same time and download together.</p>
-<div class="sessions-bar"><a id="dl-latest" class="dl-latest" href="/download/latest.tar" hidden>&#x2B07;&#xFE0E; Download latest run</a></div>
-<div class="table-wrap">
-<table id="sessions"><thead><tr><th>Recording</th><th>Started</th><th>Finished</th><th class="num">Duration</th><th class="num">Files</th><th class="num">Size</th><th>State</th><th><span hidden>Download</span></th></tr></thead><tbody></tbody></table>
+<section id="recordings" aria-labelledby="recordings-heading">
+<div class="section-head">
+<h2 id="recordings-heading">Recordings</h2>
+<a id="dl-latest" class="dl-latest" href="/download/latest.tar" hidden>Download latest</a>
 </div>
-<p id="sessions-empty" class="muted" hidden>No recordings yet. Press Start recording to make the first one.</p>
+<div id="sessions" class="session-list"></div>
+<p id="sessions-empty" class="muted" hidden>No recordings yet.</p>
 </section>
+</main>
 
 <footer class="partners">
+<img src="/logos/impactlab.png" alt="ImpactLab" width="158" height="40" loading="lazy">
 <img src="/logos/cmu-qatar.webp" alt="Carnegie Mellon University Qatar">
 <img class="logo-cs" src="/logos/cs-cmu-qatar.webp" alt="Computer Science, Carnegie Mellon University in Qatar">
 <img class="logo-s3d" src="/logos/s3d.png" alt="Software and Societal Systems Department">
 </footer>
 
 <script>
-const $=id=>document.getElementById(id);let recording=false,lastSet='';
+const $=id=>document.getElementById(id);
+let recording=false,starting=false,finalizing=false,online=false,lastSet='',savingSelection=false,action='',actionError='';
+let settingsTail=Promise.resolve(true),settingCount=0,settingFailed=false,pollRequest=null;
 // Live views. Every frame comes with the time the camera took it (the Pi's clock). Frames wait a moment
 // (LIVE.delay) and are drawn on a steady clock, so uneven arrival over Wi-Fi does not show; both views use
 // the same clock, so they stay in step. LIVE.base = smallest (arrival time - camera time) seen = the fastest trip.
-const OLD=!(window.ReadableStream&&window.createImageBitmap&&window.AbortController);   // then: plain MJPEG in an <img>
+const OLD=new URLSearchParams(location.search).get('preview')==='mjpeg'||!(window.ReadableStream&&window.createImageBitmap&&window.AbortController);
 const LIVE={base:null,delay:.12,last:0,views:{},showDet:true};
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
-function mkView(name,id){const v={name,el:$(id),on:false,q:[],late:[],shown:0,fps:0,ctl:null,ctx:null,seen:0};LIVE.views[name]=v;
- if(OLD){const im=document.createElement('img');im.id=id;im.alt=v.el.getAttribute('aria-label');im.hidden=v.el.hidden;v.el.replaceWith(im);v.el=im;}
+function mkView(name,id){const v={name,el:$(id),on:false,q:[],late:[],shown:0,fps:0,ctl:null,ctx:null,seen:0,frame:0,retry:0};LIVE.views[name]=v;
+ if(OLD){const im=document.createElement('img');im.id=id;im.alt=v.el.getAttribute('aria-label');im.hidden=v.el.hidden;v.el.replaceWith(im);v.el=im;
+  im.onerror=()=>{clearTimeout(v.retry);v.retry=setTimeout(()=>{if(v.on&&!document.hidden)refreshView(v);},2000);};}
  else{v.ctx=v.el.getContext('2d');pump(v);}}
-function setView(name,on){const v=LIVE.views[name];if(v.on===on)return;v.on=on;
- if(OLD){if(on)v.el.src='/stream/'+name+'?'+Date.now();else v.el.removeAttribute('src');}
- else if(!on&&v.ctl)v.ctl.abort();}
+function refreshView(v){if(OLD){
+  clearTimeout(v.retry);
+  if(v.on&&!document.hidden)v.el.src='/stream/'+v.name+'?'+Date.now();else v.el.removeAttribute('src');
+ }else if(v.ctl&&(!v.on||document.hidden))v.ctl.abort();}
+function setView(name,on){const v=LIVE.views[name];if(v.on===on)return;v.on=on;v.frame=performance.now();refreshView(v);}
+function stalled(name){const v=LIVE.views[name];return !OLD&&v.on&&performance.now()-v.frame>5000;}
 function drop(v){for(const f of v.q)f.bmp.close();v.q=[];v.late=[];}
 function dets(j){   // the objects found in a frame: in the JPEG's first comment, after the frame's time (see rgbget_pi)
  if(j.length<8||j[2]!==0xFF||j[3]!==0xFE)return null;const n=(j[4]<<8)|j[5],txt=new TextDecoder().decode(j.subarray(6,4+n)),i=txt.indexOf(' det=');
- if(i<0)return null;try{return JSON.parse(txt.slice(i+5));}catch(x){return null;}}
+ if(n<2||4+n>j.length||i<0)return null;
+ try{const list=JSON.parse(txt.slice(i+5));return Array.isArray(list)?list.filter(d=>Array.isArray(d)&&d.length===6&&d.slice(1).every(Number.isFinite)):null;}catch(x){return null;}}
 function drawDets(ctx,c,list){const lw=Math.max(2,c.width/220),fs=Math.max(12,Math.round(c.width/30));
  ctx.save();ctx.lineWidth=lw;ctx.font='600 '+fs+'px "Avenir Next",Avenir,-apple-system,"Segoe UI",Roboto,Arial,sans-serif';ctx.textBaseline='top';
  for(const [label,score,x,y,w,h] of list){const X=x*c.width,Y=y*c.height,Wd=w*c.width,Hd=h*c.height,t=label+' '+Math.round(score*100)+'%';
@@ -1268,49 +1840,104 @@ function drawDets(ctx,c,list){const lw=Math.max(2,c.width/220),fs=Math.max(12,Ma
   ctx.fillStyle='#fff';ctx.fillText(t,X-lw/2+fs*.3,ty+fs*.2);}
  ctx.restore();}
 function arrive(v,t,a,bmp,det){const d=a-t;   // t: camera time, a: arrival time (both seconds, different clocks)
- LIVE.base=LIVE.base===null?d:Math.min(d,LIVE.base+Math.min(1,a-LIVE.last)*5e-4);LIVE.last=a;   // creeps up 0.5 ms/s: follows clock drift
+ if(LIVE.base!==null&&Math.abs(d-LIVE.base)>5){Object.values(LIVE.views).forEach(drop);LIVE.base=null;}
+ LIVE.base=LIVE.base===null?d:Math.min(d,LIVE.base+Math.min(1,Math.max(0,a-LIVE.last))*5e-4);LIVE.last=a;
  v.late.push(d-LIVE.base);if(v.late.length>150)v.late.shift();
- v.q.push({t,bmp,det});while(v.q.length>90)v.q.shift().bmp.close();}
+ v.q.push({t,bmp,det});while(v.q.length>12)v.q.shift().bmp.close();}
 async function pump(v){for(;;){
  if(!v.on||document.hidden){await sleep(250);continue;}
- v.ctl=new AbortController();v.seen=performance.now();   // seen: when data last came (ms)
+ const ctl=new AbortController();v.ctl=ctl;v.seen=performance.now();
  if(!Object.values(LIVE.views).some(o=>o!==v&&o.on&&performance.now()-o.seen<3000))LIVE.base=null;   // no view running: the Pi's clock may have restarted
- try{const r=await fetch('/frames/'+v.name,{signal:v.ctl.signal,cache:'no-store'});if(!r.ok)throw 0;
-  const rd=r.body.getReader();let buf=new Uint8Array(0);
+ let rd;
+ try{const r=await fetch('/frames/'+v.name,{signal:ctl.signal,cache:'no-store'});if(!r.ok||!r.body)throw new Error('Preview unavailable');
+  rd=r.body.getReader();let buf=new Uint8Array(0);
   for(;;){const {done,value}=await rd.read();if(done)break;const a=performance.now()/1000;v.seen=a*1000;
    const nb=new Uint8Array(buf.length+value.length);nb.set(buf);nb.set(value,buf.length);buf=nb;
+   const frames=[];
    while(buf.length>=12){const dv=new DataView(buf.buffer,buf.byteOffset,12),t=dv.getFloat64(0,true),n=dv.getUint32(8,true);
+    if(n>10*1024*1024||!Number.isFinite(t))throw new Error('Invalid preview frame');
     if(buf.length<12+n)break;
-    const jpg=buf.slice(12,12+n);buf=buf.subarray(12+n);
-    if(n)arrive(v,t,a,await createImageBitmap(new Blob([jpg],{type:'image/jpeg'})),v.name==='rgb'?dets(jpg):null);}}
- }catch(x){}
+    if(n){frames.push({t,jpg:buf.subarray(12,12+n)});if(frames.length>4)frames.shift();}
+    buf=buf.subarray(12+n);}
+   for(const {t,jpg} of frames){
+    let bmp;try{bmp=await createImageBitmap(new Blob([jpg],{type:'image/jpeg'}));}catch(x){continue;}
+    if(ctl.signal.aborted||!v.on||document.hidden){bmp.close();break;}
+    v.frame=performance.now();arrive(v,t,a,bmp,v.name==='rgb'?dets(jpg):null);
+   }}
+ }catch(x){}finally{ctl.abort();if(rd)rd.releaseLock();v.ctl=null;}
  drop(v);await sleep(1000);}}
-function draw(){const T=LIVE.base===null?-1:performance.now()/1000-LIVE.base-LIVE.delay;   // camera time to show now
+function draw(){requestAnimationFrame(draw);
+ const T=LIVE.base===null?-1:performance.now()/1000-LIVE.base-LIVE.delay;   // camera time to show now
  for(const v of Object.values(LIVE.views)){let f=null;
   while(v.q.length&&v.q[0].t<=T){if(f)f.bmp.close();f=v.q.shift();}
-  if(f){const c=v.el;if(c.width!==f.bmp.width||c.height!==f.bmp.height){c.width=f.bmp.width;c.height=f.bmp.height;}
-   v.ctx.drawImage(f.bmp,0,0);f.bmp.close();v.shown++;if(f.det&&f.det.length&&LIVE.showDet)drawDets(v.ctx,c,f.det);}}
- requestAnimationFrame(draw);}
+  if(f){try{const c=v.el;if(c.width!==f.bmp.width||c.height!==f.bmp.height){c.width=f.bmp.width;c.height=f.bmp.height;}
+   v.ctx.drawImage(f.bmp,0,0);v.shown++;if(f.det&&f.det.length&&LIVE.showDet)drawDets(v.ctx,c,f.det);
+  }catch(x){}finally{f.bmp.close();}}}}
 function tune(){let want=0;   // once a second: frames shown per second; delay = how late frames arrive (95 % of them) + 40 ms
  for(const v of Object.values(LIVE.views)){v.fps=v.shown;v.shown=0;
   if(v.on&&v.ctl&&performance.now()-v.seen>5000)v.ctl.abort();   // silent for 5 s (the server sends something every 2 s): connect again
   const l=v.late.filter(x=>x<.5).sort((x,y)=>x-y);   // half a second late is a break in the link, not unevenness
   if(l.length>20)want=Math.max(want,l[Math.floor(l.length*.95)]);}
  if(want){want=Math.min(.5,want+.04);LIVE.delay=want>LIVE.delay?want:LIVE.delay+(want-LIVE.delay)*.1;}}
-function viewNote(name){const v=LIVE.views[name];return OLD||!v.on?'':' · view '+v.fps+'/s, buffer '+Math.round(LIVE.delay*1000)+' ms';}
-mkView('event','feed-evt');mkView('rgb','feed-rgb');mkView('thermal','feed-thermal');setView('event',true);
-if(!OLD){requestAnimationFrame(draw);setInterval(tune,1000);
- document.addEventListener('visibilitychange',()=>{if(document.hidden)for(const v of Object.values(LIVE.views))if(v.ctl)v.ctl.abort();});}   // nobody looking: stop the streams
+function previewRates(){return Object.values(LIVE.views).filter(v=>v.on&&v.fps).map(v=>v.name+' '+v.fps+'/s').join(', ');}
+mkView('event','feed-evt');mkView('rgb','feed-rgb');mkView('thermal','feed-thermal');
+if(!OLD){requestAnimationFrame(draw);setInterval(tune,1000);}
+else $('detect-hint').append(' This browser uses the MJPEG fallback. Live boxes are unavailable; saved detections and annotations are unaffected.');
+document.addEventListener('visibilitychange',()=>{Object.values(LIVE.views).forEach(refreshView);if(!document.hidden)poll();});
 function esc(t){return String(t??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
 function fmtS(s){if(s==null)return'';s=Math.round(s);const h=Math.floor(s/3600),m=Math.floor(s%3600/60);
  return (h?h+':'+String(m).padStart(2,'0'):m)+':'+String(s%60).padStart(2,'0');}
 function fmtT(ms){if(!ms)return'';const d=new Date(ms),p=n=>String(n).padStart(2,'0');
  return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate())+' '+p(d.getHours())+':'+p(d.getMinutes())+':'+p(d.getSeconds());}
-function pill(id,text,cls){const e=$(id);e.textContent=text;e.hidden=!text;e.className='pill'+(cls?' '+cls:'');}   // no text: no pill
+function pill(id,text,cls){const e=$(id);if(e.textContent!==text)e.textContent=text;e.hidden=!text;e.className='pill'+(cls?' '+cls:'');}
 function stat(id,text,cls){const e=$(id);e.textContent=text;e.className='st'+(cls?' '+cls:'');}
-async function post(u){try{return await fetch(u,{method:'POST'});}catch(x){return {ok:false,json:async()=>({})};}}
-$('btn-start').onclick=async()=>{$('btn-start').disabled=true;await post('/api/start');await poll();loadRecs();};
-$('btn-stop').onclick=async()=>{$('btn-stop').disabled=true;pill('p-state','Stopping…','warn');await post('/api/stop');await poll();loadRecs();setTimeout(loadRecs,4000);};
+async function request(url,method='GET',timeout=4500){
+ const ctl=window.AbortController?new AbortController():null;
+ let timer;
+ try{return await Promise.race([
+  (async()=>{const r=await fetch(url,{method,signal:ctl?.signal,cache:'no-store'});return {ok:r.ok,data:await r.json()};})(),
+  new Promise(resolve=>{timer=setTimeout(()=>{if(ctl)ctl.abort();resolve({ok:false,data:{error:'Pi request timed out'}});},timeout);})
+ ]);}catch(x){return {ok:false,data:{error:'No connection to the Pi'}};}finally{clearTimeout(timer);}
+}
+function post(url,timeout=30000){return request(url,'POST',timeout);}
+function queueSetting(save){
+ if(!settingCount)settingFailed=false;
+ settingCount++;
+ settingsTail=settingsTail.then(async()=>{
+  try{const r=await save();if(!r.ok)settingFailed=true;return r;}
+  finally{settingCount--;lastSet='';if(!action)poll();}
+ });
+ return settingsTail;
+}
+function updateControls(){
+ const locked=!online||starting||recording||finalizing||!!action;
+ const selected=['evt','rgb','thermal'].some(g=>$('sel-'+g).checked);
+ $('btn-start').disabled=locked||!selected;
+ $('btn-stop').disabled=!online||!!action||!recording;
+ $('btn-start').hidden=recording;$('btn-stop').hidden=!recording;
+ $('step').textContent='Select at least one sensor.';$('step').hidden=selected||locked;
+ for(const g of ['evt','rgb','thermal'])$('sel-'+g).disabled=locked||savingSelection||$('sel-'+g).dataset.available!=='1';
+ for(const f of FIELDS)if(f.k)$('s-'+f.k).disabled=locked;
+ for(const g of CAMS)$('reset-'+g).disabled=locked;
+}
+async function changeRecording(next){
+ if(action||!online)return;
+ const button=$('btn-'+next),focused=document.activeElement===button;
+ const pending=settingCount>0;
+ action=next;actionError='';updateControls();
+ pill('p-state',next==='start'?(pending?'Saving settings…':'Starting…'):'Saving…',next==='start'?'':'rec');
+ if(next==='start'&&pending)await settingsTail;
+ if(next==='start'&&pending&&settingFailed){actionError='Recording was not started because a setting could not be saved.';}
+ else{
+  const r=await post('/api/'+next,90000);
+  if(!r.ok||r.data.error)actionError=r.data.error||'Could not '+next+' recording.';
+ }
+ action='';await poll();await poll();loadRecs();
+ if(focused&&(document.activeElement===document.body||document.activeElement===button)){
+  const available=$('btn-'+(recording?'stop':'start'));if(!available.disabled)available.focus();}
+}
+$('btn-start').onclick=()=>changeRecording('start');
+$('btn-stop').onclick=()=>changeRecording('stop');
 // Camera settings. One entry per setting: g = camera, k = the server's key, l = label, t = kind (num, sel, chk, txt),
 // o = choices [value, text], u = unit, step, mul = shown value x mul is what is sent, show = when it is offered.
 // An entry with h is a sub-heading.
@@ -1343,6 +1970,7 @@ const FIELDS=[
  {g:'rgb',k:'rgb_detect_min',l:'Lowest confidence (0.05 to 0.95)',t:'num',step:.05,show:s=>s.rgb_detect!=='off'},
  {g:'rgb',k:'rgb_detect_max',l:'Most objects per image',t:'num',step:1,show:s=>s.rgb_detect!=='off'},
  {g:'rgb',k:'rgb_detect_show',l:'Show detections in the live view',t:'chk',show:s=>s.rgb_detect!=='off'},
+ {g:'rgb',k:'rgb_detect_annotated',l:'Save annotated frames',t:'chk',show:s=>s.rgb_detect!=='off'},
  {g:'thermal',k:'thermal_ports',l:'Mux ports, left to right',t:'txt'},
  {g:'thermal',k:'thermal_format',l:'What is saved',t:'sel',o:[['json','Temperatures (JSON)'],['tif','Color images only (TIFF)']]},
  {g:'thermal',k:'thermal_rotate',l:'Live view rotation',t:'sel',o:[['0','0° (as the sensor sends it)'],['90','90°'],['180','180°'],['270','270°']]},
@@ -1370,77 +1998,210 @@ for(const g of CAMS)$('f-'+g).innerHTML=FIELDS.filter(f=>f.g===g).map(f=>f.h?'<h
  f.t==='chk'?'<label class="fld chk" id="w-'+f.k+'"><input type="checkbox" id="s-'+f.k+'"><span>'+esc(f.l)+'</span></label>':
  '<label class="fld" id="w-'+f.k+'"><span>'+esc(f.l)+'</span>'+(f.t==='sel'?'<select id="s-'+f.k+'">'+(f.o||[]).map(o=>'<option value="'+esc(o[0])+'">'+esc(o[1])+'</option>').join('')+'</select>':
  f.t==='txt'?'<input id="s-'+f.k+'" type="text" autocomplete="off">':
- '<input id="s-'+f.k+'" type="number" inputmode="decimal" step="'+f.step+'">')+'</label>').join('');
+ '<input id="s-'+f.k+'" type="number" step="'+f.step+'">')+'</label>').join('');
 function shown(f,v){return f.t==='chk'?!!v:(f.t==='num'?String(+(v/(f.mul||1)).toFixed(4)):String(v));}
-async function saveSettings(q,g){const r=await post('/api/settings?'+new URLSearchParams(q));let m='Saved. The live view shows it in a few seconds.';
- if(!r.ok){m='Not saved';try{m='Not saved: '+((await r.json()).error||'no connection');}catch(x){}}
- if(g)$('msg-'+g).textContent=m;lastSet='';poll();}
-for(const g of ['rgb','thermal'])$('sel-'+g).onchange=()=>saveSettings({['record_'+g]:$('sel-'+g).checked?1:0});
+function saveSettings(q,g){$('msg-'+g).textContent='Saving…';return queueSetting(async()=>{
+ const r=await post('/api/settings?'+new URLSearchParams(q));
+ $('msg-'+g).textContent=r.ok?'Saved.':'Not saved: '+(r.data.error||'Pi request failed');return r;
+ });}
+for(const g of ['evt','rgb','thermal'])$('sel-'+g).onchange=async()=>{
+ const selected=$('sel-'+g).checked;
+ savingSelection=true;actionError='';updateControls();
+ await queueSetting(async()=>{
+  const r=await post('/api/settings?'+new URLSearchParams({['record_'+g]:selected?1:0}));
+  if(!r.ok)actionError=r.data.error||'Sensor selection could not be saved';
+  savingSelection=false;return r;
+ });};
 for(const f of FIELDS)if(f.k)$('s-'+f.k).onchange=e=>{const el=e.target;
  saveSettings({[f.k]:f.t==='chk'?(el.checked?1:0):(f.t==='num'?(el.value===''?'':+(el.value*(f.mul||1)).toFixed(6)):el.value)},f.g);};
 for(const g of CAMS)$('reset-'+g).onclick=()=>saveSettings({reset:g},g);
+for(const g of CAMS)$('f-'+g).onsubmit=e=>{e.preventDefault();document.activeElement.blur();};
 function showSettings(s,spec,lim,has){const key=JSON.stringify([s,spec,lim,has,recording]);if(key===lastSet)return;lastSet=key;   // has: which cameras this Pi has
- for(const g of ['rgb','thermal']){$('sel-'+g).checked=s['record_'+g]&&has[g];$('sel-'+g).disabled=recording||!has[g];}let n=0;
+ for(const g of ['evt','rgb','thermal']){const el=$('sel-'+g);if(!savingSelection)el.checked=s['record_'+g]&&has[g];el.dataset.available=has[g]?'1':'0';}let n=0,skipped=false;
  for(const f of FIELDS){if(!f.k)continue;const el=$('s-'+f.k),w=$('w-'+f.k),sp=Object.assign({},spec[f.k]),on=!f.show||f.show(s);
   if(f.k==='rgb_exposure_ms'&&lim.exposure_ms)[sp.lo,sp.hi]=lim.exposure_ms;      // the camera's own range, once it runs
   if(f.k==='rgb_gain'&&lim.gain)[sp.lo,sp.hi]=lim.gain;
   if(f.dyn&&el.dataset.o!==String(sp.choices)){el.dataset.o=String(sp.choices);   // choices from the Pi: the models found there
    el.innerHTML=sp.choices.map(o=>'<option value="'+esc(o)+'">'+esc(o==='off'?'Off':o==='fake'?'Made-up objects (test)':o.replace(/^imx500_network_|_pp[.]rpk$/g,'').replace(/_/g,' '))+'</option>').join('');}
   if(f.t==='num'&&sp.lo!=null){el.min=sp.lo/(f.mul||1);el.max=sp.hi/(f.mul||1);el.title=(sp.lo/(f.mul||1))+' to '+(sp.hi/(f.mul||1))+', default '+shown(f,sp.default);}
-  if(document.activeElement!==el){if(f.t==='chk')el.checked=!!s[f.k];else el.value=shown(f,s[f.k]);}
-  el.disabled=recording;w.hidden=!on;const chg=shown(f,s[f.k])!==shown(f,sp.default);w.classList.toggle('chg',chg);
+  if(f.t==='num'&&sp.lo!=null){if(sp.lo<0)el.removeAttribute('inputmode');else el.inputMode='decimal';}
+  if(document.activeElement!==el&&!settingCount){if(f.t==='chk')el.checked=!!s[f.k];else el.value=shown(f,s[f.k]);}else skipped=true;
+  w.hidden=!on;const chg=shown(f,s[f.k])!==shown(f,sp.default);w.classList.toggle('chg',chg);
   if(chg&&on&&has[f.g])n++;}
- for(const g of CAMS)$('reset-'+g).disabled=recording;
- $('set-summary').textContent='Show settings ('+(has.rgb?'RGB: '+s.rgb_fps+' images/s at '+s.rgb_size.replace('x',' × ')+' · ':'')+(has.thermal?'Thermal: mux ports '+s.thermal_ports.replace(/,/g,', ')+' · ':'')+(n?n+(n>1?' settings':' setting')+' changed from default':'all at default')+')';}
+ if(skipped)lastSet='';
+ $('set-summary').textContent='Camera settings'+(n?' · '+n+' changed':'');}
 const placeOf=(i,n)=>n===1?'Camera':n===3?['Left','Centre','Right'][i]:(i===0?'Left':i===n-1?'Right':'Camera '+(i+1));
 function showThermal(t){const q=t.status||{},cams=q.cameras||[],on=t.mode!=='off',gone=cams.filter(c=>c.state==='no camera');
- $('card-thermal').hidden=$('thermal-toggle').hidden=$('thermal-settings').hidden=!t.available;if(!t.available)return'';
+ $('card-thermal').hidden=$('thermal-toggle').hidden=$('thermal-settings').hidden=!t.available;
+ if(!t.available){setView('thermal',false);return'';}
  LIVE.views.thermal.el.hidden=$('cams-thermal').hidden=!on;$('ph-thermal').hidden=on;setView('thermal',on);
- stat('st-thermal',t.mode==='recording'?'Recording':(t.mode==='live'?(recording?'Live, not recorded':'Live'):'Off'),t.mode==='recording'?'running':(t.mode==='live'?'live':''));
+ feedState('thermal','thermal',t.mode,recording&&t.want&&t.error);
  $('cams-thermal').innerHTML=cams.map((c,i)=>'<li><strong>'+placeOf(i,cams.length)+'</strong>'+
-  (c.state==='ok'?c.min_c.toFixed(1)+' to '+c.max_c.toFixed(1)+' °C':'<span'+(c.state==='starting'?'':' class="gone"')+'>'+({'no camera':'no camera on port '+c.port,'no image':'no image',starting:'starting…'}[c.state]||'')+'</span>')+'</li>').join('');
- $('note-thermal').textContent=!on?'':(t.mode==='recording'?(q.saved??0)+' images · '+(q.format==='tif'?'colors only':'temperatures')+' · '+(q.mb_written??0).toFixed(1)+' MB · dropped '+(q.dropped??0):'32 × 24 each')+(q.fps?' · '+q.fps.toFixed(1)+' images/s per camera':'')+
-  (q.not_plausible?' · '+q.not_plausible+' unreadable images skipped':'')+viewNote('thermal');
+  (c.state==='ok'&&c.min_c!=null&&c.max_c!=null?c.min_c.toFixed(1)+' to '+c.max_c.toFixed(1)+' °C':'<span'+(c.state==='starting'?'':' class="gone"')+'>'+esc({'no camera':'no camera on port '+c.port,'no image':'no image',starting:'starting…'}[c.state]||'')+'</span>')+'</li>').join('');
+ $('note-thermal').textContent=!on?'':(t.mode==='starting'?'Waiting for capture…':
+  t.mode==='recording'&&q.saved!=null?q.saved+' images saved':'32 × 24 per camera')+
+  (q.fps?' · '+q.fps.toFixed(1)+' images/s per camera':'')+(q.dropped?' · '+q.dropped+' dropped':'')+
+  (q.not_plausible?' · '+q.not_plausible+' unreadable images skipped':'');
  $('ph-thermal').textContent=t.error||'not running';
  if(!on)return t.want&&recording?t.error:'';                     // a camera chosen for this recording is not in it: say so at the top
  if(!gone.length)return t.error||'';
  const used=cams.map(c=>c.port),other=(q.ports_with_a_camera||[]).filter(p=>!used.includes(p));
- return 'Thermal: no camera on mux port '+gone.map(c=>c.port).join(', ')+(other.length?' (found one on port '+other.join(', ')+': set "Mux ports" under Show settings)':': check its cable');}
-async function poll(){let s;try{s=await (await fetch('/api/status')).json();}catch(x){pill('p-state','No connection','warn');return;}
- recording=s.mode==='recording';const r=s.rgb,e=s.evt||{},q=r.status||{};
- pill('p-state',recording?('Recording '+fmtS(s.elapsed_s)):(s.mode==='live'?'':'Event camera off'),recording?'rec':(s.mode==='live'?'live':'warn'));
+ return 'Thermal: no camera on mux port '+gone.map(c=>c.port).join(', ')+(other.length?' (found one on port '+other.join(', ')+': set "Mux ports" under Camera settings)':': check its cable');}
+function feedState(id,name,mode,failed=false){
+ const text=mode==='finalizing'?'Saving…':failed?'Recording failed':mode==='starting'?'Starting…':stalled(name)?'No new frames':mode==='recording'?'Recording':
+  mode==='live'?(recording?'Live, not recorded':'Live'):'Off';
+ stat('st-'+id,text,text==='Recording'?'running':text.startsWith('Live')?'live':'');
+}
+function poll(){
+ if(!pollRequest)pollRequest=readStatus().finally(()=>{pollRequest=null;});
+ return pollRequest;
+}
+async function readStatus(){
+ const reply=await request('/api/status'),s=reply.data;
+ if(!reply.ok||!s?.settings||!s.rgb||!s.thermal){
+  online=false;updateControls();pill('p-state','No connection · retrying…','warn');
+  for(const [id,name] of [['evt','event'],['rgb','rgb'],['thermal','thermal']]){
+   stat('st-'+id,'Disconnected','');setView(name,false);
+  }
+  $('rec-time').textContent='';return;
+ }
+ const reconnect=!online;online=true;if(reconnect)loadRecs();
+ const changed=recording!==(s.mode==='recording')||starting!==(s.mode==='starting')||finalizing!==(s.mode==='finalizing');
+ starting=s.mode==='starting';
+ recording=s.mode==='recording';finalizing=s.mode==='finalizing';if(changed)loadRecs();
+ const r=s.rgb,e=s.evt||{},q=r.status||{},eventOn=s.evt_mode!=='off';
+ const modes=[s.evt_mode,r.mode,s.thermal.mode];
+ const phase=action==='start'?(settingCount?'Saving settings…':'Starting…'):action==='stop'||finalizing?'Saving…':
+  starting||(recording&&!modes.includes('recording')&&modes.includes('starting'))?'Starting…':
+  recording&&!modes.includes('recording')&&Object.keys(s.sensor_errors||{}).length?'Recording failed':recording?'Recording':'Ready';
+ pill('p-state',phase,recording?'rec':'');
  const p=s.power;pill('p-power',p.readable?('Power: '+(p.input_volts?p.input_volts.toFixed(2)+' V ':'')+(p.flags.length?p.flags.join(', '):'ok')):'Power: unknown',
   !p.readable?'warn':(p.flags.some(f=>f.includes('now'))?'rec':(p.flags.length?'warn':'')));
- pill('p-temp',s.sys.temp_c!=null?s.sys.temp_c.toFixed(0)+' °C':'temp ?',s.sys.temp_c>=80?'warn':'');
+ pill('p-temp','CPU temperature: '+(s.sys.temp_c!=null?s.sys.temp_c.toFixed(0)+' °C':'unknown'),s.sys.temp_c>=80?'warn':'');
  pill('p-wifi','Wi-Fi: '+(s.sys.wifi||'?')+(s.sys.ip?' · '+s.sys.ip:''),s.sys.wifi?'':'warn');
- pill('p-disk',s.sys.disk_free_gb+' GB free',s.sys.disk_free_gb<5?'warn':'');
- $('btn-start').disabled=recording;$('btn-stop').disabled=!recording;$('btn-start').hidden=recording;$('btn-stop').hidden=!recording;   // one button, in one place
- $('step').textContent=recording?'Recording. Press Stop recording to finish and save it.':'Choose sensors, then press Start recording';
- $('rec-time').textContent=recording?('recording '+s.group):'';
- const errs=[s.error,s.view_error,r.available&&r.mode!=='off'?r.error:'',showThermal(s.thermal)].filter(Boolean);$('banner').hidden=!errs.length;$('banner').textContent=errs.join(' · ');
- stat('st-evt',recording?'Recording':(s.mode==='live'?'Live':'Off'),recording?'running':(s.mode==='live'?'live':''));
- $('note-evt').textContent=e.events_per_s!=null?((e.events_per_s/1e6).toFixed(2)+' M events/s'+(recording?(' · '+e.mb_per_s.toFixed(1)+' MB/s · '+e.mb_written.toFixed(0)+' MB · dropped '+(e.dropped+e.queue_full)):(' · '+e.format))+viewNote('event')):'waiting for the camera…';
+ const lowDisk=s.sys.disk_free_gb!=null&&s.sys.disk_free_gb<5;
+ pill('p-disk',s.sys.disk_free_gb==null?'Storage: unknown':'Storage: '+s.sys.disk_free_gb+' GB free',lowDisk?'warn':'');
+ const previews=previewRates();
+ pill('p-previews',previews?'Preview rates: '+previews+' · '+Math.round(LIVE.delay*1000)+' ms buffer':'');
+ const capture=[['Event',e,s.evt_mode],['RGB',q,r.mode],['Thermal',s.thermal.status,s.thermal.mode]]
+  .filter(([,status,mode])=>status&&mode==='recording'&&status.mb_written!=null)
+  .map(([name,status])=>name+' '+status.mb_written.toFixed(1)+' MB'+(status.mb_per_s!=null?' at '+status.mb_per_s.toFixed(1)+' MB/s':''));
+ pill('p-capture',capture.length?'Written: '+capture.join(' · '):'');
+ const exposure=[q.exposure_ms!=null?q.exposure_ms.toFixed(1)+' ms exposure':'',q.gain!=null?q.gain.toFixed(1)+' gain':'',...(q.notes||[])].filter(Boolean);
+ pill('p-rgb-notes',r.available&&exposure.length?'RGB: '+exposure.join(' · '):'');
+ $('rec-time').textContent=recording?fmtS(s.elapsed_s):'';
+ const annotationError=recording&&q.annotations?.error;
+ const errs=[actionError,s.error,s.setup_error,s.evt_error,s.view_error,...Object.values(s.sensor_errors||{}),
+  r.available&&(r.mode!=='off'||(recording&&r.want))?r.error:'',showThermal(s.thermal),
+  annotationError?'Could not save annotated RGB frames: '+annotationError:'',
+  p.flags.some(f=>f.includes('now'))?'Power: '+p.flags.filter(f=>f.includes('now')).join(', '):'',
+  lowDisk?'Low storage: '+s.sys.disk_free_gb+' GB free.':'',
+  s.sys.temp_c>=80?'Device temperature: '+s.sys.temp_c.toFixed(0)+' °C.':''].filter(Boolean);
+ $('banner').hidden=!errs.length;const warning=[...new Set(errs)].join(' · ');if($('banner').textContent!==warning)$('banner').textContent=warning;
+ setView('event',eventOn);LIVE.views.event.el.hidden=!eventOn;
+ feedState('evt','event',s.evt_mode,recording&&s.sensor_errors?.evt);
+ const evtDropped=(e.dropped??0)+(e.queue_full??0);
+ $('note-evt').textContent=eventOn&&e.events_per_s!=null?(e.events_per_s/1e6).toFixed(2)+' M events/s · '+e.format+
+  (s.evt_mode==='recording'&&evtDropped?' · '+evtDropped+' dropped':''):(s.evt_available?'Waiting for the camera…':'Event camera disabled or recorder unavailable.');
  $('card-rgb').hidden=$('rgb-toggle').hidden=$('rgb-settings').hidden=!r.available;
  if(r.available){const on=r.mode!=='off',im=LIVE.views.rgb.el;im.hidden=!on;$('ph-rgb').hidden=on;setView('rgb',on);
   if(q.size)im.style.aspectRatio=q.size[0]+'/'+q.size[1];
-  stat('st-rgb',r.mode==='recording'?'Recording':(r.mode==='live'?(recording?'Live, not recorded':'Live'):'Off'),r.mode==='recording'?'running':(r.mode==='live'?'live':''));
-  const exp=(q.exposure_ms!=null?' · exposure '+q.exposure_ms.toFixed(1)+' ms':'')+(q.gain!=null?' · gain '+q.gain.toFixed(1):'')+(q.detect?(q.detect.on?' · detection: '+q.detect.objects+(q.detect.objects===1?' object':' objects'):' · detection not running'):'')+((q.notes||[]).length?' · note: '+q.notes.join('; '):'');
-  $('note-rgb').textContent=(r.mode==='recording'?((q.saved??0)+' images · '+(q.save_fps??'')+'/s · '+(q.mb_written??0).toFixed(0)+' MB · dropped '+(q.dropped??0)+exp):
-   (r.mode==='live'?((q.size?q.size[0]+' × '+q.size[1]:'')+exp):''))+(on?viewNote('rgb'):'');
-  $('ph-rgb').textContent=r.error||'not running';}
- LIVE.showDet=!!s.settings.rgb_detect_show;showSettings(s.settings,s.spec,q.limits||{},{rgb:r.available,thermal:s.thermal.available,evt:true});$('limits-from').textContent=s.limits_from;$('erc').textContent=s.erc>0?(s.erc/1e6)+' million':'an unlimited number of';}
-function stateTag(t){t=String(t??'');   // done: green; recording: solid red; stopped early or dropped data: red; sync counts: gray
- const c=t==='done'?'ok':(t==='recording'?'rec':(/stopped|dropped|failed/.test(t)?'warn':''));return '<span class="tag'+(c?' '+c:'')+'">'+esc(t)+'</span>';}
-async function loadRecs(){let r;try{r=await (await fetch('/api/recordings')).json();}catch(x){return;}
- $('sessions-empty').hidden=r.length>0;$('dl-latest').hidden=!r.some(x=>x.state!=='recording');
- $('sessions').querySelector('tbody').innerHTML=r.map((x,i)=>{const first=!i||r[i-1].group!==x.group;   // rows of one run share a group
-  return '<tr'+(first?' class="run"':'')+'><td>'+(first&&x.label?'<strong class="rec-name">'+esc(x.label)+'</strong><br>':'')+esc(x.name)+'</td><td>'+fmtT(x.started_ms)+'</td><td>'+(fmtT(x.finished_ms).slice(0,10)===fmtT(x.started_ms).slice(0,10)?fmtT(x.finished_ms).slice(11):fmtT(x.finished_ms))+'</td><td class="num">'+fmtS(x.duration_s)+'</td><td class="num">'+(x.files??'')+'</td><td class="num">'+(x.size_mb??'')+' MB</td><td>'+stateTag(x.state)+'</td><td>'+
-  (x.state==='recording'||!first?'':'<a href="/download/'+encodeURIComponent(x.group)+'.tar">Download</a> · <a href="/api/run/'+encodeURIComponent(x.group)+'" target="_blank" rel="noopener" title="The settings this recording was made with (its run.json files)">Settings</a> · <a href="#" class="rename" data-group="'+esc(x.group)+'" data-label="'+esc(x.label)+'" title="Give this recording a name; its folders keep their names">'+(x.label?'Rename':'Name')+'</a>')+'</td></tr>';}).join('');}
-$('sessions').addEventListener('click',async e=>{const a=e.target.closest('a.rename');if(!a)return;e.preventDefault();
- const name=prompt('Name for this recording (letters, digits, spaces, . - _, up to 40). Leave empty to remove the name.',a.dataset.label);if(name===null)return;
- const r=await post('/api/rename?'+new URLSearchParams({group:a.dataset.group,name}));
- if(!r.ok){let m='no connection';try{m=(await r.json()).error||m;}catch(x){}alert('Not renamed: '+m);}loadRecs();});
-setInterval(poll,1000);setInterval(loadRecs,10000);poll();loadRecs();
+  feedState('rgb','rgb',r.mode,recording&&s.sensor_errors?.rgb);
+   const detail=r.mode==='starting'?'Waiting for capture…':r.mode==='recording'&&q.saved!=null?q.saved+' images saved'+
+    (q.annotations?.enabled&&q.annotations.saved!=null?' · '+q.annotations.saved+' annotated':'')+
+    (q.dropped?' · '+q.dropped+' dropped':''):
+    (q.size?q.size.join(' × '):'');
+   $('note-rgb').textContent=on?[detail,q.detect?(q.detect.on?'Detection on':'Detection unavailable'):''].filter(Boolean).join(' · '):'';
+   $('ph-rgb').textContent=r.error||'not running';}else setView('rgb',false);
+ LIVE.showDet=!!s.settings.rgb_detect_show;
+ showSettings(s.settings,s.spec,q.limits||{},{rgb:r.available,thermal:s.thermal.available,evt:s.evt_available});
+ updateControls();$('limits-from').textContent=s.limits_from;$('erc').textContent=s.erc>0?(s.erc/1e6)+' million':'an unlimited number of';}
+const streamNames={evt:'Event camera',rgb:'RGB camera',thermal:'Thermal cameras',sync:'Time alignment',imu:'IMU'};
+const sessionNodes=new Map();
+let recordsRequest=null,recordsAgain=false;
+const inProgress=row=>['recording','finalizing'].includes(row.session_state);
+function stateTag(state){
+ const text=String(state||'Unknown'),kind=/stopped|dropped|failed/.test(text)?'warn':text==='recording'?'rec':text==='done'?'ok':'';
+ return '<span class="tag '+kind+'">'+esc(text.charAt(0).toUpperCase()+text.slice(1))+'</span>';
+}
+function streamDetails(rows){
+ return rows.map(row=>{
+  const name=streamNames[row.name.split('-')[0]]||row.name;
+  const metrics=[fmtS(row.duration_s),row.files==null?'':row.files+' files',row.size_mb==null?'':row.size_mb+' MB'];
+  return '<div class="stream-row"><strong>'+esc(name)+'</strong><span>'+esc(metrics.filter(Boolean).join(' · '))+
+   '</span>'+stateTag(row.state)+'</div>';
+ }).join('');
+}
+function updateSession(group,rows){
+ const first=rows[0],active=inProgress(first);
+ let entry=sessionNodes.get(group);
+ if(!entry){
+  const node=document.createElement('article');
+  node.className='session';
+  node.dataset.group=group;
+  node.innerHTML='<div class="session-main"><div><h3 class="session-title"></h3><div class="session-meta"></div></div>'+
+   '<div class="session-action"></div></div><details class="session-details"><summary>Details</summary>'+
+   '<div class="stream-list"></div><div class="session-links"><a target="_blank" rel="noopener">Run settings</a>'+
+   '<button type="button" class="rename">Rename</button></div></details>';
+  entry={node,title:node.querySelector('.session-title'),meta:node.querySelector('.session-meta'),
+   action:node.querySelector('.session-action'),streams:node.querySelector('.stream-list'),rename:node.querySelector('.rename')};
+  node.querySelector('.session-links a').href='/api/run/'+encodeURIComponent(group);
+  sessionNodes.set(group,entry);
+ }
+ const signature=JSON.stringify(rows);
+ if(entry.signature===signature)return entry.node;
+ entry.signature=signature;
+ entry.title.textContent=first.label||'Recording';
+ const date=fmtT(first.started_ms).slice(0,16)||group;
+ const duration=first.finished_ms?fmtS(Math.max(...rows.map(row=>row.duration_s||0))):'';
+ const warning=rows.find(row=>/stopped|dropped|failed/.test(row.state));
+ entry.meta.innerHTML='<span>'+esc(duration?date+' · '+duration:date)+'</span>'+
+  stateTag(active?first.session_state:warning?warning.state:'done');
+ if(entry.active!==active){
+  entry.action.innerHTML=active?'':'<a href="/download/'+encodeURIComponent(group)+'.tar">Download</a>';
+  entry.active=active;
+ }
+ entry.streams.innerHTML=(first.session_note?'<p class="muted">'+esc(first.session_note)+'</p>':'')+streamDetails(rows);
+ entry.rename.dataset.label=first.label||'';
+ entry.rename.hidden=active;
+ return entry.node;
+}
+function loadRecs(){
+ if(recordsRequest){recordsAgain=true;return recordsRequest;}
+ recordsRequest=readRecordings().finally(()=>{recordsRequest=null;if(recordsAgain){recordsAgain=false;loadRecs();}});
+ return recordsRequest;
+}
+async function readRecordings(){
+ const r=await request('/api/recordings'),rows=r.data;
+ if(!r.ok||!Array.isArray(rows)){
+  $('sessions-empty').textContent='Could not refresh recordings. Retrying…';
+  $('sessions-empty').hidden=false;return;
+ }
+ const groups=new Map(),list=$('sessions');
+ for(const row of rows){
+  if(!groups.has(row.group))groups.set(row.group,[]);
+  groups.get(row.group).push(row);
+ }
+ $('sessions-empty').textContent='No recordings yet.';$('sessions-empty').hidden=groups.size>0;
+ $('dl-latest').hidden=!rows.some(row=>!inProgress(row));
+ for(const [group,entry] of sessionNodes)if(!groups.has(group)){entry.node.remove();sessionNodes.delete(group);}
+ let i=0;
+ for(const [group,streams] of groups){
+  const node=updateSession(group,streams),current=list.children[i++];
+  if(node!==current)list.insertBefore(node,current||null);
+ }
+}
+$('sessions').addEventListener('click',async e=>{
+ const button=e.target.closest('button.rename');if(!button)return;
+ const name=prompt('Recording name (up to 40 letters, digits, spaces, dots, hyphens or underscores). Leave blank to clear.',button.dataset.label);
+ if(name===null)return;
+ const r=await post('/api/rename?'+new URLSearchParams({group:button.closest('.session').dataset.group,name}));
+ if(!r.ok)alert('Not renamed: '+(r.data.error||'no connection'));
+ loadRecs();
+});
+setInterval(poll,1000);setInterval(loadRecs,10000);
+window.addEventListener('online',poll);
+updateControls();poll();loadRecs();
 </script></body></html>"""
 
 
@@ -1463,24 +2224,45 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        if self.path in ("/", "/index.html"):
+        if self.path.split("?", 1)[0] in ("/", "/index.html"):
             return self._send(200, PAGE, "text/html; charset=utf-8")
         if self.path == "/api/status":
-            el = time.monotonic() - REC.started_mono if REC.started_mono else None
-            return self._send(200, {"mode": REC.mode, "group": REC.group, "elapsed_s": el, "error": REC.error,
-                                    "evt": evt_status(), "power": power_status(), "sys": system_status(),
+            with REC.lock:
+                mode, group, started, error = REC.mode, REC.group, REC.started_mono, REC.error
+                proc, event_recording, event_error = REC.proc, REC.event_recording, REC.event_error
+                errors = dict(REC.sensor_errors)
+            el = time.monotonic() - started if started is not None else None
+            event = evt_status() if proc is not None and proc.poll() is None else {}
+            with REC.lock:
+                if REC.proc is not proc or REC.event_recording != event_recording:
+                    proc, event_recording, event_error = REC.proc, REC.event_recording, REC.event_error
+                    event = {}
+            event_mode = "off"
+            if proc is not None and proc.poll() is None:
+                event_mode = "live"
+                if event_recording:
+                    directory = DATA / group / ("evt-" + group) if group else None
+                    event_mode = "recording" if recording_ready("evt", event, directory) else "starting"
+            rgb_mode, rgb_error, rgb_status, rgb_failure = RGBREC.snapshot(group)
+            thermal_mode, thermal_error, thermal_status, thermal_failure = THERMREC.snapshot(group)
+            for sensor, failure in (("rgb", rgb_failure), ("thermal", thermal_failure)):
+                if failure:
+                    errors[sensor] = failure
+            power, system = device_readings()
+            return self._send(200, {"mode": mode, "group": group, "elapsed_s": el, "error": error,
+                                    "evt": event, "evt_mode": event_mode, "evt_available": REC.event_available(),
+                                    "evt_error": event_error, "setup_error": REC.setup_error, "sensor_errors": errors,
+                                    "power": power, "sys": system,
                                     "events_in_view": VIEW.events_in_view,
                                     "view_error": " · ".join(n for n in (
                                         "" if EVT_PAINTS["ok"] else VIEW_OFF_NOTE,
                                         ROI_OFF_NOTE if CFG["evt_roi"] != "off" and not EVT_ROI["ok"] else "") if n),
                                     "settings": CFG.get(), "spec": CFG.public_spec(), "erc": CFG["evt_erc"],
                                     "limits_from": CFG.limits_from,
-                                    "rgb": {"available": RGBREC.available(), "want": CFG["record_rgb"], "mode": RGBREC.mode,
-                                            "error": RGBREC.error,
-                                            "status": RGBREC.status() if RGBREC.mode != "off" else {}},
+                                    "rgb": {"available": RGBREC.available(), "want": CFG["record_rgb"], "mode": rgb_mode,
+                                            "error": rgb_error, "status": rgb_status},
                                     "thermal": {"available": THERMREC.available(), "want": CFG["record_thermal"],
-                                                "mode": THERMREC.mode, "error": THERMREC.error,
-                                                "status": THERMREC.status() if THERMREC.mode != "off" else {}}})
+                                                "mode": thermal_mode, "error": thermal_error, "status": thermal_status}})
         if self.path == "/api/recordings":
             return self._send(200, recordings())
         m = re.fullmatch(r"/logos/([a-z0-9-]+)\.(png|webp)", self.path)
@@ -1510,7 +2292,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     out["%s/run.json" % d.name] = read_json(d / "run.json")
             return self._send(200, json.dumps(out, indent=2))
         if self.path == "/download/latest.tar":
-            done = [g.name for g in groups() if not (REC.mode == "recording" and REC.group == g.name)]
+            done = [g.name for g in groups() if not REC.busy(g.name)]
             return self._download(done[0]) if done else self._send(404, {"error": "no recordings yet"})
         m = re.fullmatch(r"/download/(g[0-9T]+Z?)\.tar", self.path)
         if m:
@@ -1518,10 +2300,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return self._send(404, {"error": "not found"})
 
     def do_POST(self):
+        if CLOSING.is_set():
+            return self._send(503, {"error": "Dashboard is shutting down."})
+        origin = self.headers.get("Origin")
+        if origin and origin not in {"http://" + self.headers.get("Host", ""), "https://" + self.headers.get("Host", "")}:
+            return self._send(403, {"error": "Use the dashboard from its own address."})
         if self.path == "/api/start":
-            return self._send(200, {"group": REC.start_recording()})
+            try:
+                group = REC.start_recording()
+            except ValueError as e:
+                return self._send(400, {"error": str(e)})
+            except OSError as e:
+                return self._send(500, {"error": "Could not initialize the recording: %s" % e})
+            return self._send(200, {"group": group})
         if self.path == "/api/stop":
-            return self._send(200, {"group": REC.stop_recording()})
+            try:
+                group = REC.stop_recording()
+            except FinalizationError as e:
+                return self._send(500, {"group": e.group, "error": str(e)})
+            except ValueError as e:
+                return self._send(409, {"error": str(e)})
+            return self._send(200, {"group": group, "error": ""})
         url = urllib.parse.urlsplit(self.path)
         if url.path == "/api/rename":
             q = {k: v[0] for k, v in urllib.parse.parse_qs(url.query, keep_blank_values=True).items()}
@@ -1530,19 +2329,28 @@ class Handler(http.server.BaseHTTPRequestHandler):
             except (ValueError, OSError) as e:
                 return self._send(400, {"error": str(e)})
         if url.path == "/api/settings":
-            if REC.mode == "recording":
-                return self._send(409, {"error": "stop the recording first"})
             q = {k: v[0] for k, v in urllib.parse.parse_qs(url.query, keep_blank_values=True).items()}
+            if not REC.control.acquire(blocking=False):
+                return self._send(409, {"error": "Another Start or settings change is in progress."})
             try:
-                restart = CFG.change(q, reset=q.pop("reset", None))
-            except ValueError as e:
-                return self._send(400, {"error": str(e)})
-            if "evt" in restart:                          # the live views show the new settings at once
-                REC.start_live()
-            if "rgb" in restart:
-                RGBREC.start_live()
-            if "thermal" in restart:
-                THERMREC.start_live()
+                with REC.lock:
+                    busy = REC.mode in ("starting", "recording", "finalizing") or REC.pending_writers()
+                if busy:
+                    return self._send(409, {"error": "stop the recording first"})
+                try:
+                    restart = CFG.change(q, reset=q.pop("reset", None))
+                except ValueError as e:
+                    return self._send(400, {"error": str(e)})
+                except OSError as e:
+                    return self._send(500, {"error": "Could not save settings: %s" % e})
+                if "evt" in restart:
+                    REC.start_live(restart=True)
+                if "rgb" in restart:
+                    RGBREC.start_live(restart=True)
+                if "thermal" in restart:
+                    THERMREC.start_live(restart=True)
+            finally:
+                REC.control.release()
             return self._send(200, CFG.get())
         return self._send(404, {"error": "not found"})
 
@@ -1589,21 +2397,70 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def _download(self, group):
         gdir = DATA / group
-        if not gdir.is_dir() or (REC.mode == "recording" and REC.group == group):
-            return self._send(409 if gdir.is_dir() else 404, {"error": "recording in progress" if gdir.is_dir() else "no such recording"})
+        if not gdir.is_dir():
+            return self._send(404, {"error": "no such recording"})
+        if REC.busy(group):
+            return self._send(409, {"error": "recording in progress or still being saved"})
+        run_path = gdir / "run.json"
+        with contextlib.ExitStack() as stack:
+            try:
+                # Rename replaces this entry. The header and TAR must both use the open inode.
+                metadata = stack.enter_context(run_path.open("rb"))
+            except FileNotFoundError:
+                metadata = None
+            except OSError as e:
+                return self._send(500, {"error": "Could not open recording metadata: %s" % e})
+            label = ""
+            if metadata is not None:
+                try:
+                    run = json.load(metadata)
+                    if isinstance(run, dict):
+                        label = str(run.get("name") or "")
+                except ValueError:
+                    pass
+                metadata.seek(0)
+            self._send_tar(gdir, run_path, metadata, label)
+
+    def _send_tar(self, gdir, run_path, metadata, label):
+        group = gdir.name
         self.send_response(200)
         self.send_header("Content-Type", "application/x-tar")
-        label = str(read_json(gdir / "run.json").get("name") or "")
         fname = group + ("_" + label.replace(" ", "_") if NAME_OK.fullmatch(label) else "")
         self.send_header("Content-Disposition", 'attachment; filename="%s.tar"' % fname)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Transfer-Encoding", "chunked")
         self.send_header("Connection", "close")
         self.end_headers()
-        try:
-            with tarfile.open(fileobj=self.wfile, mode="w|") as tar:
-                tar.add(str(gdir), arcname=group)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
         self.close_connection = True
+        self.connection.settimeout(30)
+        output = self.wfile
+
+        class Chunked:
+            def write(self, data):
+                if data:
+                    output.write(b"%x\r\n" % len(data))
+                    output.write(data)
+                    output.write(b"\r\n")
+                return len(data)
+
+        try:
+            with tarfile.open(fileobj=Chunked(), mode="w|") as tar:
+                def add(path):
+                    name = str(Path(group) / path.relative_to(gdir))
+                    # An atomic writer can remove its temporary file before tar can stat it.
+                    if path == run_path or re.search(r"\.tmp(?:\.?[0-9]+)?$", path.name):
+                        return
+                    tar.add(path, arcname=name, recursive=False)
+                    if not path.is_symlink() and path.is_dir():
+                        for child in sorted(path.iterdir()):
+                            add(child)
+
+                add(gdir)
+                if metadata is not None:
+                    tar.addfile(tar.gettarinfo(arcname=group + "/run.json", fileobj=metadata), metadata)
+            output.write(b"0\r\n\r\n")
+        except (OSError, tarfile.TarError) as e:
+            print("Download %s ended early: %s" % (group, e), file=sys.stderr)
 
 
 class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
@@ -1611,38 +2468,70 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
     allow_reuse_address = True
 
 
+def shutdown_recorders():
+    def finish():
+        # A Start already in progress owns any writers it has started until it publishes the session.
+        with REC.control:
+            pass
+        REC.stop_recording(reason="dashboard stopped")
+        REC.finished.wait()
+
+    def cleanup(target):
+        try:
+            target()
+        except (OSError, subprocess.SubprocessError) as e:
+            print(e, file=sys.stderr, flush=True)
+
+    deadline = time.monotonic() + SHUTDOWN_SECONDS
+    workers = [threading.Thread(target=cleanup, args=(target,), daemon=True) for target in (
+        finish, REC.stop_live_for_shutdown,
+        lambda: RGBREC.stop_all(live_only=True), lambda: THERMREC.stop_all(live_only=True))]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(max(0, deadline - time.monotonic()))
+    if any(worker.is_alive() for worker in workers):
+        print("Dashboard shutdown deadline reached; unfinished recordings will be recovered on startup.",
+              file=sys.stderr, flush=True)
+
+
 def main():
     DATA.mkdir(parents=True, exist_ok=True)
-    if os.path.exists(SETUP):
-        subprocess.run([SETUP], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
-    EVT_DEV["path"] = find_evt_device()
-    EVT_PAINTS["ok"], EVT_ROI["ok"] = evtget_can()
-    CFG.ask_camera()
-    if not EVT_PAINTS["ok"]:
-        print(VIEW_OFF_NOTE, flush=True)
-    threading.Thread(target=VIEW.run, daemon=True).start()
-    threading.Thread(target=REC.watch, daemon=True).start()
-    threading.Thread(target=RGBVIEW.run, daemon=True).start()
-    threading.Thread(target=RGBREC.watch, daemon=True).start()
-    threading.Thread(target=THERMALVIEW.run, daemon=True).start()
-    threading.Thread(target=THERMREC.watch, daemon=True).start()
-    REC.start_live()
-    RGBREC.start_live()
-    THERMREC.start_live()
+    def request_shutdown(*_):
+        CLOSING.set()
 
-    def shutdown(*_):
-        REC.stop_recording(reason="dashboard stopped")
-        REC._stop_proc(5)
-        RGBREC.stop_all()
-        THERMREC.stop_all()
-        os._exit(0)
-
-    signal.signal(signal.SIGTERM, shutdown)
-    signal.signal(signal.SIGINT, shutdown)
-    print("DalilSENSE dashboard on port %d (data in %s, event camera %s format %s, RGB camera %s, thermal cameras %s)" % (
-        PORT, DATA, EVT_DEV["path"] or "/dev/video0 (default)", CFG["evt_format"], ("%s at %g images/s" % (CFG["rgb_size"], CFG["rgb_fps"])) if RGBREC.available() else "off",
-        ("on mux ports " + CFG["thermal_ports"]) if THERMREC.available() else "off"), flush=True)
-    Server(("0.0.0.0", PORT), Handler).serve_forever()
+    signal.signal(signal.SIGTERM, request_shutdown)
+    signal.signal(signal.SIGINT, request_shutdown)
+    server = Server((BIND, PORT), Handler)  # fail on a busy port before opening any device
+    server.timeout = .5
+    try:
+        if EVENT and os.path.exists(SETUP):
+            try:
+                subprocess.run([SETUP], check=True, timeout=20)
+            except (OSError, subprocess.SubprocessError) as e:
+                REC.setup_error = "Event camera setup failed: %s" % e
+                print(REC.setup_error, file=sys.stderr, flush=True)
+        if not CLOSING.is_set() and REC.event_available():
+            EVT_PAINTS["ok"], EVT_ROI["ok"] = evtget_can()
+            CFG.ask_camera()
+        recovery = threading.Thread(target=REC.recover_recordings, daemon=True)
+        recovery.start()
+        while recovery.is_alive() and not CLOSING.is_set():
+            recovery.join(.25)
+        if CLOSING.is_set():
+            return
+        REC.start_live()
+        RGBREC.start_live()
+        THERMREC.start_live()
+        for target in (VIEW.run, RGBVIEW.run, THERMALVIEW.run, REC.watch, RGBREC.watch, THERMREC.watch):
+            threading.Thread(target=target, daemon=True).start()
+        print("DalilSENSE dashboard at %s:%d (data in %s)" % (BIND, PORT, DATA), flush=True)
+        while not CLOSING.is_set():
+            server.handle_request()
+    finally:
+        CLOSING.set()
+        server.server_close()
+        shutdown_recorders()
 
 
 if __name__ == "__main__":

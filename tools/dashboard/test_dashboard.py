@@ -15,12 +15,15 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 HERE = Path(__file__).resolve().parent
 MLXGET = HERE.parent / "mlxget"
@@ -66,11 +69,13 @@ class Dash:
             self.port = s.getsockname()[1]
         self.data, self.during = self.dir / "data", {}
         d = lambda f: str(self.dir / f)
-        self.p = subprocess.Popen([sys.executable, str(HERE / "dashboard.py")], stdout=open(d("log"), "w"), stderr=subprocess.STDOUT, preexec_fn=heed_ctrl_c, env=dict(
-            os.environ, **dict(dict(DALIL_PORT=str(self.port), DALIL_DATA=str(self.data), DALIL_EVTGET=str(fake), DALIL_SETUP="/none", DALIL_EVT_DEVICE="none",
-                                    DALIL_EVT_VIEW=d("evt.bin"), DALIL_STATUS=d("evt.json"), DALIL_SETTINGS=d("settings.json"), DALIL_RGB_ARGS="--fake",
-                                    DALIL_RGBGET=str(HERE.parent / "rgbget/rgbget_pi.py"), DALIL_RGB_PREVIEW=d("rgb.jpg"), DALIL_RGB_STATUS=d("rgb.json"),
-                                    DALIL_MLXGET=str(MLXGET / "mlxget_sim"), DALIL_THERMAL_VIEW=d("th.bin"), DALIL_THERMAL_STATUS=d("th.json")), **env)))
+        with open(d("log"), "w") as log:
+            self.p = subprocess.Popen([sys.executable, str(HERE / "dashboard.py")], stdout=log, stderr=subprocess.STDOUT, preexec_fn=heed_ctrl_c, env=dict(
+                os.environ, **dict(dict(DALIL_PORT=str(self.port), DALIL_DATA=str(self.data), DALIL_EVTGET=str(fake), DALIL_SETUP="/none", DALIL_EVT_DEVICE="none",
+                                        DALIL_EVT_VIEW=d("evt.bin"), DALIL_STATUS=d("evt.json"), DALIL_SETTINGS=d("settings.json"), DALIL_RGB_ARGS="--fake",
+                                        DALIL_RGBGET=str(HERE.parent / "rgbget/rgbget_pi.py"), DALIL_RGB_PREVIEW=d("rgb.jpg"), DALIL_RGB_STATUS=d("rgb.json"),
+                                        DALIL_MLXGET=str(MLXGET / "mlxget_sim"), DALIL_THERMAL_VIEW=d("th.bin"), DALIL_THERMAL_STATUS=d("th.json")), **env)))
+        unittest.addModuleCleanup(self.close)
 
     def get(self, path, post=False):
         """(HTTP code, body)"""
@@ -138,6 +143,10 @@ def full():
     d.reset = d.json("/api/settings?reset=thermal", post=True)
     d.json("/api/settings?record_thermal=0", post=True)
     d.g_off = d.record(2)
+    d.json("/api/settings?record_evt=0&rgb_detect=fake&rgb_detect_show=0", post=True)
+    d.g_rgb = d.record(2)
+    d.json("/api/settings?record_rgb=0", post=True)
+    d.empty_start = d.json("/api/start", post=True)
     return d
 
 
@@ -169,11 +178,6 @@ D = {}
 def setUpModule():
     with ThreadPoolExecutor(4) as ex:
         D.update(zip(("full", "missing", "none", "no_mux"), ex.map(lambda f: f(), (full, missing, none, no_mux))))
-
-
-def tearDownModule():
-    for d in D.values():
-        d.close()
 
 
 def sync_rows(g):
@@ -242,6 +246,41 @@ class ThreeCameras(unittest.TestCase):
         self.assertIsNone(json.loads((g / "run.json").read_text())["thermal"])
         self.assertNotIn("thermal", ",".join(sync_rows(g)[0]))
 
+    def test_event_camera_can_be_excluded(self):
+        g = self.d.g_rgb
+        during = self.d.during[g.name][0]
+        self.assertEqual((during["mode"], during["evt_mode"], during["rgb"]["mode"]),
+                         ("recording", "live", "recording"))
+        self.assertFalse((g / ("evt-" + g.name)).exists())
+        run = json.loads((g / "run.json").read_text())
+        self.assertIsNone(run["event_camera"])
+        self.assertIsNone(run["evtget_exit_code"])
+        rows = sync_rows(g)
+        self.assertTrue(rows)
+        self.assertTrue(all(not row["evt_files"] for row in rows))
+        self.assertEqual(self.d.empty_start["http"], 400)
+
+    def test_clean_and_annotated_rgb_download(self):
+        g = self.d.g_rgb
+        self.assertFalse(self.d.during[g.name][0]["settings"]["rgb_detect_show"])
+        rgb = g / ("rgb-" + g.name)
+        with (rgb / "frames.csv").open(newline="") as f:
+            clean = list(csv.DictReader(f))
+        with (rgb / "annotated" / "frames.csv").open(newline="") as f:
+            annotated = list(csv.DictReader(f))
+        def frame_key(row):
+            return row["idx"], row["mono_ns"], row["wall_ms"], row["file"]
+
+        self.assertTrue(clean)
+        self.assertEqual([frame_key(row) for row in clean], [frame_key(row) for row in annotated])
+        name = clean[0]["file"]
+        self.assertNotEqual((rgb / name).read_bytes(), (rgb / "annotated" / name).read_bytes())
+        clean_files = {frame["file"] for frame in clean}
+        self.assertTrue(all(row["anchor_files"] in clean_files for row in sync_rows(g)))
+        archive = self.d.get("/download/%s.tar" % g.name)[1]
+        with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+            self.assertIn(f"{g.name}/{rgb.name}/annotated/{name}", tar.getnames())
+
 
 class Faults(unittest.TestCase):
     def test_one_camera_missing(self):
@@ -267,6 +306,160 @@ class Faults(unittest.TestCase):
         self.assertFalse(d.live["thermal"]["available"])
         self.assertFalse((d.g / ("thermal-" + d.g.name)).exists())
         self.assertIsNone(json.loads((d.g / "run.json").read_text())["thermal"])
+
+
+class RecordingLifecycle(unittest.TestCase):
+    def setUp(self):
+        import dashboard as d
+
+        self.d = d
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.enterContext(patch.multiple(
+            d, DATA=root, SETTINGS=root / "settings.json", STATUS=str(root / "evt.json"),
+            LIVE_LOG=str(root / "evt.log"), SETUP="/none", MIN_FREE_GB=0,
+            CLOSING=threading.Event(), EVT_DEV={"path": "fake"}, EVT_PAINTS={"ok": True}, EVT_ROI={"ok": True},
+            REC=d.Recorder(), RGBREC=d.RgbRecorder(), THERMREC=d.ThermalRecorder(),
+            find_evt_device=Mock(return_value=("fake", "")), evtget_can=Mock(return_value=(True, True)),
+            device_readings=Mock(return_value=({}, {}))))
+        self.enterContext(patch.object(d, "CFG", d.Settings()))
+        self.enterContext(patch.object(d.CFG, "ask_camera"))
+        for rec in (d.RGBREC, d.THERMREC):
+            self.enterContext(patch.object(rec, "STATUS", str(root / (rec.SENSOR + ".json"))))
+        for rec, availability, status in ((d.REC, "event_available", d.STATUS),
+                                          (d.RGBREC, "available", d.RGBREC.STATUS),
+                                          (d.THERMREC, "available", d.THERMREC.STATUS)):
+            self.enterContext(patch.object(rec, availability, return_value=True))
+            self.enterContext(patch.object(rec, "_spawn", side_effect=partial(self.spawn, status=status)))
+
+    @staticmethod
+    def spawn(args, log_path=None, *, status):
+        proc = Mock(returncode=None)
+        proc.poll.side_effect = lambda: proc.returncode
+        proc.wait.side_effect = lambda timeout: proc.returncode
+
+        def stop(sig):
+            proc.returncode = 0
+
+        proc.send_signal.side_effect = stop
+        if "-o" in args:
+            folder = Path(args[args.index("-o") + 1])
+            folder.mkdir()
+            if folder.name.startswith("rgb-"):
+                (folder / "rgb_capture_0_0_1800000000000.jpg").touch()
+            Path(status).write_text(json.dumps({"mode": "recording", "recording": True}))
+        return proc
+
+    def request(self, path, post=False):
+        handler = self.d.Handler.__new__(self.d.Handler)
+        handler.path, handler.headers = path, {}
+        handler.send_response = Mock()
+        handler.send_header = handler.end_headers = Mock()
+        handler.connection, handler.wfile = Mock(), io.BytesIO()
+        (handler.do_POST if post else handler.do_GET)()
+        handler.send_response.assert_called_once()
+        return handler.send_response.call_args.args[0], handler.wfile.getvalue()
+
+    def start(self, evt=True, rgb=True, thermal=True):
+        self.d.CFG.change(dict(record_evt=evt, record_rgb=rgb, record_thermal=thermal))
+        code, body = self.request("/api/start", post=True)
+        self.assertEqual(code, 200, body)
+        return json.loads(body)["group"]
+
+    def watch_once(self, rec):
+        with patch.object(self.d.CLOSING, "wait", side_effect=[False, True]):
+            rec.watch()
+
+    def run_metadata(self, group):
+        return json.loads((self.d.DATA / group / "run.json").read_text())
+
+    def test_download_stays_gated_if_live_event_process_exits_during_sync(self):
+        d = self.d
+        d.REC.start_live()
+        live = d.REC.proc
+        group = self.start(evt=False, thermal=False)
+        path = f"/download/{group}.tar"
+        snapshots = []
+        sync = d.write_sync
+
+        def held_sync(gdir):
+            for exit_code in (None, 7):
+                live.returncode = exit_code
+                self.watch_once(d.REC)
+                code, rows = self.request("/api/recordings")
+                snapshots.append((code, {row["session_state"] for row in json.loads(rows)},
+                                  self.request(path)[0], self.request("/download/latest.tar")[0]))
+            return sync(gdir)
+
+        self.assertEqual(self.request(path)[0], 409)
+        with patch.object(d, "write_sync", side_effect=held_sync):
+            code, body = self.request("/api/stop", post=True)
+        self.assertEqual((code, json.loads(body)["group"]), (200, group))
+        self.assertEqual(snapshots, [(200, {"finalizing"}, 409, 404)] * 2)
+        self.assertEqual((self.request(path)[0], self.request("/download/latest.tar")[0]), (200, 200))
+        run = self.run_metadata(group)
+        self.assertEqual(run["sync_state"], "complete")
+        self.assertIsNone(run["evtget_exit_code"])
+        self.assertNotIn("evt", run["sensor_errors"])
+
+    def test_sole_rgb_recorder_death_finalizes_without_stop_click(self):
+        d = self.d
+        group = self.start(evt=False, thermal=False)
+        d.RGBREC.proc.returncode = 7
+        self.watch_once(d.RGBREC)
+        self.watch_once(d.REC)
+        run = self.run_metadata(group)
+        self.assertEqual((run["stop_reason"], run["rgbget_exit_code"]), ("all recorders stopped", 7))
+        self.assertIn("rgb", run["sensor_errors"])
+        self.assertEqual(self.request(f"/download/{group}.tar")[0], 200)
+
+    def test_event_recorder_death_leaves_rgb_and_thermal_recording(self):
+        d = self.d
+        group = self.start()
+        rgb, thermal = d.RGBREC.proc, d.THERMREC.proc
+        d.REC.proc.returncode = 7
+        self.watch_once(d.REC)
+        code, body = self.request("/api/status")
+        status = json.loads(body)
+        self.assertEqual((code, status["group"], status["mode"]), (200, group, "recording"))
+        self.assertIn("evt", status["sensor_errors"])
+        for side, proc in ((d.RGBREC, rgb), (d.THERMREC, thermal)):
+            self.assertIs(side.proc, proc)
+            self.assertEqual(status[side.SENSOR]["mode"], "recording")
+            proc.send_signal.assert_not_called()
+        self.assertEqual(self.request("/api/stop", post=True)[0], 200)
+        run = self.run_metadata(group)
+        self.assertEqual((run["evtget_exit_code"], run["rgbget_exit_code"], run["mlxget_exit_code"]), (7, 0, 0))
+
+    def test_shutdown_during_recording_finalizes_and_stops_pipelines(self):
+        d = self.d
+        handlers, session = {}, {}
+        server = Mock()
+
+        def shutdown_during_request():
+            session["group"] = self.start()
+            session["procs"] = [rec.proc for rec in (d.REC, d.RGBREC, d.THERMREC)]
+            handlers[signal.SIGTERM](signal.SIGTERM, None)
+
+        server.handle_request.side_effect = shutdown_during_request
+        for view in (d.VIEW, d.RGBVIEW, d.THERMALVIEW):
+            self.enterContext(patch.object(view, "run", return_value=None))
+        for rec in (d.REC, d.RGBREC, d.THERMREC):
+            self.enterContext(patch.object(rec, "watch", return_value=None))
+        with patch.object(d, "Server", return_value=server), patch.object(d, "SHUTDOWN_SECONDS", 5), \
+                patch.object(d.signal, "signal", side_effect=handlers.__setitem__):
+            d.main()
+        server.handle_request.assert_called_once()
+        server.server_close.assert_called_once()
+        run = self.run_metadata(session["group"])
+        self.assertEqual((run["stop_reason"], run["sync_state"]), ("dashboard stopped", "complete"))
+        self.assertEqual((run["evtget_exit_code"], run["rgbget_exit_code"], run["mlxget_exit_code"]), (0, 0, 0))
+        for rec, proc in zip((d.REC, d.RGBREC, d.THERMREC), session["procs"]):
+            proc.send_signal.assert_called_once_with(signal.SIGINT)
+            proc.wait.assert_called_once()
+            self.assertIsNone(rec.proc)
+            self.assertEqual(rec._spawn.call_count, 2)  # one live process and one recording process
 
 
 class Shutdown(unittest.TestCase):
