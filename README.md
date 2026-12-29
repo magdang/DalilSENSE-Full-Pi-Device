@@ -1,5 +1,7 @@
 # DalilSENSE Pi
 
+**Original work by Marco Casagrande at CMU ImpactLab.** This repository is based on his [original DalilSENSE-Full-Pi-Device repository](https://github.com/cmu-impactlab/DalilSENSE-Full-Pi-Device). It preserves the original commit history and adds recording, verification, and deployment improvements.
+
 **A chest-worn recorder that captures event, RGB and thermal camera data on one clock.** Start it from your phone, walk, download. [Use it](#quick-start).
 
 <p align="center">
