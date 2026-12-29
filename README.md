@@ -14,7 +14,7 @@ Part of DalilSENSE at ImpactLab: wearable sensing that helps blind and low-visio
 | 1. Wear it | 2. Press Start on your phone | 3. Download the recording |
 | --- | --- | --- |
 | ![The device held in a hand, its two cameras in front](docs/images/step-wear.jpg) | ![The dashboard: sensors, Start button and live views](docs/images/step-record.jpg) | ![The dashboard's list of recordings](docs/images/step-download.jpg) |
-| A Raspberry Pi 5 in a printed case, on a chest harness, powered by a USB-C power bank. | The Pi serves a web page with live views and every camera setting. | One file per recording, with a table that matches the cameras in time. |
+| A Raspberry Pi 5 in a printed case, on a chest harness, powered by a USB-C power bank. | The Pi serves a web page with live views and camera settings. | One TAR per recording, with a time-alignment table when RGB frames were saved. |
 
 ## What it records
 
@@ -24,45 +24,111 @@ Part of DalilSENSE at ImpactLab: wearable sensing that helps blind and low-visio
 | **RGB**<br>Raspberry Pi AI Camera | 4 color images per second (1 to 30) | <img src="docs/images/sensor-rgb.jpg" width="200" alt="A hand in front of an office"> |
 | **Thermal**<br>3 × MLX90640 | 4 images per second from each, 32 × 24 temperatures | <img src="docs/images/sensor-thermal.jpg" width="200" alt="Drawing of the head: three thermal cameras above the other two"><br><sub>Drawing. Tested with simulated cameras only: not yet on the device</sub> |
 
-After each recording, `sync.csv` lists for every RGB image the event data and the thermal images of that moment.
+After recording RGB, `sync.csv` lists the nearest saved event buffer and thermal images for every RGB image. A matching timestamp does not establish that the sensors exposed at the same instant.
 
 ## Quick start
 
 1. Connect the power bank and wait for the Pi to start.
-2. On the same Wi-Fi, open **http://ershadpi.local**.
-3. Tick the cameras and press **Start recording**.
-4. Press **Stop recording**, then **Download**.
+2. On the same trusted Wi-Fi, open **`http://<hostname>.local`** for your Pi (for example, `http://ershadpi.local`) or use its IP address.
+3. Tick the fitted cameras and press **Start recording**.
+4. Press **Stop recording**, wait for saving to finish, then choose **Download**.
 
 <details>
 <summary>Set up a new Pi</summary>
 
-These steps come from the code and have not been tried on an empty Pi. You need Raspberry Pi OS with **kernel 6.12 or older**, and a user named `pi`.
+Use Raspberry Pi OS on a Pi 5. The supplied service uses an account named `pi` with `/home/pi` as its home. Run the shell steps while logged in as that user. This procedure still needs a clean-image test on a physical Pi.
 
-**1. Install the event camera's driver** in `~/rpi-sensor-drivers`: steps 1 and 2 of [Prophesee's guide](https://github.com/prophesee-ai/rpi-sensor-drivers#readme).
+**1. Check out the release and stage the tools.**
 
-**2. Install what the RGB camera needs.**
+Obtain the DalilSENSE release tag or commit from the release handoff and enter it when prompted. The repository checkout supplies the Prophesee pin.
 
 ```sh
-sudo apt install python3-picamera2 python3-numpy python3-pil imx500-all
+sudo apt update
+sudo apt install git build-essential python3-numpy python3-pil
+cd /home/pi &&
+git clone https://github.com/cmu-impactlab/DalilSENSE-Full-Pi-Device.git &&
+cd DalilSENSE-Full-Pi-Device &&
+read -r RELEASE_REF &&
+test -n "$RELEASE_REF" &&
+git switch --detach "$RELEASE_REF" &&
+cp -r tools /home/pi/ &&
+sudo usermod -aG video,i2c pi
 ```
 
-**3. Copy the tools and build the recorders.**
-
+For a fitted **AI Camera**, install:
 ```sh
-git clone https://github.com/cmu-impactlab/DalilSENSE-Full-Pi-Device.git
-cp -r DalilSENSE-Full-Pi-Device/tools ~/
-make -C ~/tools/evtget
-make -C ~/tools/mlxget
+sudo apt install python3-picamera2 imx500-all rpicam-apps-lite
 ```
 
-**4. Start the dashboard now and at every boot.**
+For fitted **thermal cameras**, follow the [wiring and bus setup](tools/mlxget/README.md) and run `make -C ~/tools/mlxget`. Power off the Pi before connecting or moving any sensor cables.
+
+**2. If a GenX320 is fitted, install its pinned driver and configure the capture pipeline.**
+
+For GenX320, start with a 64-bit Raspberry Pi OS image booted into a packaged Raspberry Pi **6.12** kernel with the exact ABI header package available. Check both before building. If APT cannot supply the exact headers, stop and select an image/kernel pair with matching headers. Record the image and full kernel release for bench sign-off.
 
 ```sh
-sudo cp ~/tools/dashboard/dalil-dashboard.service /etc/systemd/system/
+uname -r
+apt-cache policy "linux-headers-$(uname -r)"
+```
+
+For a running `6.12.*` kernel with a matching APT candidate, run:
+
+```sh
+sudo apt install "linux-headers-$(uname -r)" device-tree-compiler v4l-utils &&
+test -r "/lib/modules/$(uname -r)/build/Makefile" &&
+cd /home/pi/DalilSENSE-Full-Pi-Device &&
+git submodule update --init --checkout third_party/rpi-sensor-drivers &&
+cd third_party/rpi-sensor-drivers &&
+test "$(git rev-parse HEAD)" = 8f1293c156c67c601c3a73cfb082449c7843369f &&
+make prepare &&
+make all &&
+sudo make install DTB_OUTPUT=/boot/firmware/overlays &&
+install -m 0755 rp5_setup_v4l.sh /home/pi/tools/event-camera/ &&
+make -C /home/pi/tools/evtget
+```
+
+This builds and installs for the running kernel. After a kernel change, check the new ABI and repeat the build and install before using GenX320 again. Run `make prepare` only on a fresh driver checkout. The explicit overlay destination accounts for the pinned DKMS hook's hard-coded `/boot/overlays` path. [Pinned Prophesee driver](https://github.com/prophesee-ai/rpi-sensor-drivers/tree/8f1293c156c67c601c3a73cfb082449c7843369f)
+
+**3. Apply boot settings and reboot for every sensor combination.**
+
+In `/boot/firmware/config.txt`, put the applicable lines under a final `[all]` section, outside board-specific filters:
+
+- GenX320 on **CAM/DISP1** uses `dtoverlay=genx320`. For **CAM/DISP0**, use `dtoverlay=genx320,cam0` instead.
+- For the thermal mux, set `dtparam=i2c_arm=on,i2c_arm_baudrate=400000`.
+- For the AI Camera, leave `camera_auto_detect=1` enabled in the effective configuration.
+
+If the older `genx320-live.service` is installed, run `sudo systemctl disable --now genx320-live.service` before proceeding. It opens the same capture node. Run `sudo reboot` after the configuration and group changes, even on a build without GenX320.
+
+**4. Run preflight as `pi` with the dashboard stopped.**
+
+- **GenX320:** Run `/home/pi/tools/event-camera/rp5_setup_v4l.sh` and resolve any routing errors. Use the reported capture node for the following check. Confirm `GREY` and move a hand in view during capture. Check for data rows in `frames.csv` and payload in `events.raw`. The dashboard reruns routing at startup.
+- **AI Camera:** Run `rpicam-hello --list-cameras` and confirm that it lists `imx500`. The dashboard runs `/home/pi/tools/rgbget/rgbget_pi.py`.
+- **Thermal:** Check that `/dev/i2c-1` is accessible and run `/home/pi/tools/mlxget/mlxget_pi --probe`. Confirm every fitted camera is found. The mux address is `0x70`, and each camera is at `0x33` on its own channel.
+
+```sh
+read -r EVENT_NODE   # enter the GenX320 capture node reported by the setup script
+v4l2-ctl -d "$EVENT_NODE" --get-fmt-video
+CHECK_DIR=$(mktemp -d) &&
+/home/pi/tools/evtget/evtget -d "$EVENT_NODE" --set-format evt3 -o "$CHECK_DIR" -s 3 &&
+ls -l "$CHECK_DIR" && head "$CHECK_DIR/frames.csv"
+```
+
+**5. Configure and start the dashboard.**
+
+For sensors that are not fitted, set the corresponding flag in `/etc/default/dalil-dashboard`: `DALIL_EVENT=0`, `DALIL_RGB=0`, or `DALIL_THERMAL=0`. By default the dashboard is reachable on the local network and has no login. Use a trusted private network. The service defaults to `DALIL_BIND=0.0.0.0` and `DALIL_PORT=80`. For example, a Pi at `192.168.1.50` serves `http://192.168.1.50/`. If you set `DALIL_PORT=8080`, use `http://192.168.1.50:8080/`. For local-only operation set `DALIL_BIND=127.0.0.1`.
+
+```sh
+sudo cp /home/pi/tools/dashboard/dalil-dashboard.service /etc/systemd/system/
+sudo systemctl daemon-reload
 sudo systemctl enable --now dalil-dashboard
+systemctl status dalil-dashboard --no-pager
+hostname
+hostname -I
 ```
 
-**5. Wire the thermal cameras**, if you have them: [wiring and first check](tools/mlxget/README.md).
+For thermal cameras, set the probed mux ports in physical left-to-right order under **Camera settings** (for example, `0,1,2` if wired that way). Check all fitted previews and make a short recording. Verify the downloaded TAR contains each selected stream's data and settings; `sync.csv` is RGB-anchored and is only written when RGB frames were saved.
+
+If `.local` resolution is unavailable, use the IP from `hostname -I`. If a camera is missing on the page, inspect `journalctl -u dalil-dashboard -b` and the camera's preflight results.
 
 </details>
 
