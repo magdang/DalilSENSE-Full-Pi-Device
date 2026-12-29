@@ -6,6 +6,8 @@ Use the release TAR from the handoff. It contains the recorder and dashboard sou
 
 Start with [Raspberry Pi OS Lite (64-bit), Bookworm, 2026-12-28](https://downloads.raspberrypi.com/raspios_oldstable_lite_arm64/images/raspios_oldstable_lite_arm64-2026-12-28/). The published image lists kernel and headers for `6.12.119+rpt-rpi-2712`; the bundled GenX320 driver cross-built against those headers. A physical Pi 5 reboot and capture check are still part of deployment.
 
+The SHA-256 of `2026-12-28-raspios-bookworm-arm64-lite.img.xz` is `1b00342da50dbc46751d12a841ca5bc79af43bf1f7c57907af4ba07b4a95df62`.
+
 Configure a user named `pi` and the intended private network when preparing the boot media. Fit the cameras with the Pi powered off. Boot the Pi, sign in as `pi`, and transfer the release TAR to `/home/pi`. Use the Pi's IP address if its `.local` name is unavailable.
 
 ## 2. Install the staged release
