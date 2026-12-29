@@ -4,6 +4,7 @@ import csv
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import pisync
 
@@ -20,7 +21,9 @@ class Sync(unittest.TestCase):
             (self.g / ("%s-%s" % (sensor, self.g.name))).mkdir(parents=True)
         for i in range(5):
             (self.g / ("rgb-" + self.g.name) / ("rgb_capture_0_%d_%d.jpg" % (i, T0 + 250 * i))).touch()
-        (self.g / ("evt-" + self.g.name) / "frames.csv").write_text(
+        self.evt = self.g / ("evt-" + self.g.name)
+        (self.evt / "events.raw").write_bytes(bytes(10))
+        (self.evt / "frames.csv").write_text(
             "seq,mono_ns,wall_ms,offset,length,events,first_sensor_us,last_sensor_us\n"
             + "".join("%d,%d,%d,0,10,5,1,2\n" % (i, i, T0 + 4 * i) for i in range(300)))
 
@@ -47,6 +50,22 @@ class Sync(unittest.TestCase):
         self.assertEqual((len(rows), self.info["paired"]), (5, 5))
         self.assertNotIn("thermal", self.info)
 
+    def test_missing_raw_disables_event_pairing(self):
+        (self.evt / "events.raw").unlink()
+        self.assertEqual([r["evt_files"] for r in self.rows()], [""] * 5)
+        self.assertEqual(self.info["evt_buffers"], 0)
+
+    def test_failed_publish_preserves_previous_sync(self):
+        self.rows()
+        out = self.g / self.info["file"]
+        previous = out.read_bytes()
+        (self.evt / "events.raw").unlink()
+        with patch.object(Path, "replace", side_effect=OSError("publish failed")):
+            with self.assertRaisesRegex(OSError, "publish failed"):
+                pisync.write_sync(self.g)
+        self.assertEqual(out.read_bytes(), previous)
+        self.assertEqual(list(out.parent.iterdir()), [out])
+
     def test_nearest_image_after_the_jetsons_correction(self):
         # stamped 400 ms after the scene: the image stamped T0 + 640 shows T0 + 240, the moment of RGB image 1
         self.thermal(5, [T0 + 390, T0 + 640, T0 + 890])
@@ -63,6 +82,59 @@ class Sync(unittest.TestCase):
         rows = self.rows()
         self.assertEqual([r["thermal.port4_ts_ms"] for r in rows], [str(T0), str(T0), "-1", "-1", "-1"])
         self.assertEqual([rows[2]["thermal.port4_" + c] for c in ("ts_ms", "gap_ms", "files")], ["-1", "-1", ""])
+
+    def test_clock_step_prefers_monotonic_and_preserves_legacy_wall_pairing(self):
+        # The wall clock jumped forward 500 ms between the RGB anchor and its nearest samples.
+        rgb_index = self.g / ("rgb-" + self.g.name) / "frames.csv"
+        rgb_index.write_text("file,mono_ns\nrgb_capture_0_0_%d.jpg,1000000000\n" % T0)
+        evt_index = self.evt / "frames.csv"
+        evt_index.write_text("seq,mono_ns,wall_ms,offset,length\n1,700000000,%d,0,5\n2,1005000000,%d,5,5\n"
+                             % (T0, T0 + 500))
+        self.thermal(2, [T0 + 400, T0 + 900])
+        thermal = self.g / ("thermal-" + self.g.name)
+        wall_file = "data_capture_2_0_%d.json" % (T0 + 400)
+        mono_file = "data_capture_2_1_%d.json" % (T0 + 900)
+        (thermal / "frames.csv").write_text("file,mono_ns\n%s,1100000000\n%s,1405000000\n" % (wall_file, mono_file))
+        cols = ("evt_seq", "evt_gap_ms", "thermal.port2_files", "thermal.port2_gap_ms")
+
+        row = self.rows()[0]
+        self.assertEqual([row[c] for c in cols], ["2", "5", mono_file, "5"])
+        rgb_index.unlink()  # Legacy RGB files have only the timestamp in the filename.
+        row = self.rows()[0]
+        self.assertEqual([row[c] for c in cols], ["1", "0", wall_file, "0"])
+
+    def test_backward_wall_step_and_invalid_buffers(self):
+        (self.evt / "frames.csv").write_text(
+            "seq,wall_ms,offset,length\n"
+            f"1,{T0 + 10},0,2\n"
+            f"2,{T0 + 249},2,2\n"
+            f"3,{T0 - 10},4,2\n"
+            f"4,{T0},6,0\n"
+            f"5,{T0},9,2\n"
+            f"6,{T0},-1,2\n"
+            f"7,{T0},bad,2\n"
+            f"8,{T0 + 500},8,2\n"
+        )
+        rows = self.rows()
+        self.assertEqual(self.info["evt_buffers"], 4)
+        self.assertEqual([r["evt_seq"] for r in rows], ["3", "2", "8", "8", ""])
+        self.assertEqual([r["evt_gap_ms"] for r in rows], ["10", "1", "0", "250", "-1"])
+
+    def test_only_valid_monotonic_buffers_disable_wall_fallback(self):
+        rgb = self.g / ("rgb-" + self.g.name)
+        (rgb / "frames.csv").write_text(f"file,mono_ns\nrgb_capture_0_0_{T0}.jpg,1000000000\n")
+        index = self.evt / "frames.csv"
+        index.write_text(
+            "seq,mono_ns,wall_ms,offset,length\n"
+            f"1,,{T0},0,5\n"
+            f"2,1000000000,{T0},5,0\n"
+        )
+        self.assertEqual(self.rows()[0]["evt_seq"], "1")
+        with index.open("a") as f:
+            f.write(f"3,2000000000,{T0 + 250},5,5\n")
+        rows = self.rows()
+        self.assertEqual([r["evt_seq"] for r in rows[:2]], ["", "3"])
+        self.assertEqual(self.info["matching_clocks"]["evt"], {"monotonic": 0, "wall": 2})
 
     def test_colour_images(self):
         self.thermal(2, [T0 + 400], "color", "tif")
