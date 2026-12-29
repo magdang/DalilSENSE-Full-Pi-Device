@@ -25,10 +25,14 @@ def read_raw(folder, run=None, explicit_format=None):
     fmt = None
     version = None
     offset = 0
-    if run.get("raw_header_bytes") != 0 and data.startswith(b"% "):
+    header_bytes = run.get("raw_header_bytes")
+    if header_bytes != 0 and data.startswith(b"% "):
         while True:
             end = data.find(b"\n", offset)
             if end < 0 or not data.startswith(b"% ", offset):
+                # The first EVT3 word can also be the two bytes b"% ".
+                if not header_bytes and offset == 0 and not data.startswith((b"% date ", b"% evt ", b"% format ")):
+                    break
                 raise ValueError("incomplete RAW header (missing % end)")
             line = data[offset:end].rstrip(b"\r")
             offset = end + 1

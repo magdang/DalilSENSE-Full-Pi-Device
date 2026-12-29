@@ -11,6 +11,11 @@ test_parse: test_parse.c evt_parse.c evt_parse.h
 
 test: test_parse
 	./test_parse
+ifeq ($(shell uname -s),Linux)
+	@set -e; bin=$$(mktemp); trap 'rm -f "$$bin"' EXIT; \
+		$(CC) $(CFLAGS) -UNDEBUG -o "$$bin" test_writer.c evt_parse.c -lpthread -Wl,--wrap=write; \
+		"$$bin"
+endif
 
 clean:
 	rm -f evtget test_parse

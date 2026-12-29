@@ -28,8 +28,12 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <glob.h>
 #include <getopt.h>
+#include <limits.h>
+#include <linux/media.h>
 #include <linux/videodev2.h>
+#include <math.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -41,6 +45,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/sysmacros.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -121,27 +126,75 @@ static void read_cmd(const char *cmd, char *out, size_t n) {
 }
 
 /* ----------------------------------------------------- camera sub-device */
-/* Find the sub-device that has the driver's "evt_format" control. */
-static int find_subdev(char *path, size_t n, uint32_t *fmt_id) {
-    for (int i = 0; i < 64; i++) {
-        char p[64];
-        snprintf(p, sizeof p, "/dev/v4l-subdev%d", i);
-        int fd = open(p, O_RDWR);
-        if (fd < 0) continue;
-        struct v4l2_queryctrl q;
-        memset(&q, 0, sizeof q);
-        q.id = V4L2_CTRL_FLAG_NEXT_CTRL;
-        while (xioctl(fd, VIDIOC_QUERYCTRL, &q) == 0) {
-            if (!strcmp((const char *)q.name, "evt_format")) {
-                snprintf(path, n, "%s", p);
-                *fmt_id = q.id;
-                return fd;
-            }
-            q.id |= V4L2_CTRL_FLAG_NEXT_CTRL;
+static dev_t device_number(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISCHR(st.st_mode) ? st.st_rdev : 0;
+}
+
+static int device_path(const char *pattern, dev_t number, char *path, size_t size) {
+    glob_t nodes = {0};
+    int found = 0;
+    if (number && glob(pattern, 0, NULL, &nodes) == 0) {
+        for (size_t i = 0; i < nodes.gl_pathc; i++) {
+            if (strlen(nodes.gl_pathv[i]) >= size || device_number(nodes.gl_pathv[i]) != number) continue;
+            strcpy(path, nodes.gl_pathv[i]);
+            found = 1;
+            break;
         }
-        close(fd);
     }
-    return -1;
+    globfree(&nodes);
+    return found;
+}
+
+static int linked(int fd, const struct media_entity_desc *source, uint32_t sink) {
+    if (!source->links) return 0;
+    struct media_link_desc *links = calloc(source->links, sizeof *links);
+    if (!links) return 0;
+    struct media_links_enum list = {.entity = source->id, .links = links};
+    int enabled = 0;
+    if (xioctl(fd, MEDIA_IOC_ENUM_LINKS, &list) == 0) {
+        for (unsigned i = 0; i < source->links; i++) {
+            if (links[i].source.entity == source->id && links[i].sink.entity == sink &&
+                (links[i].flags & MEDIA_LNK_FL_ENABLED)) enabled = 1;
+        }
+    }
+    free(links);
+    return enabled;
+}
+
+/* Match the enabled GenX320 -> CSI-2 -> channel 0 path configured by rp5_setup_v4l.sh. */
+static int find_camera(dev_t wanted, dev_t *video, dev_t *sensor) {
+    glob_t media = {0};
+    int matches = 0;
+    if (glob("/dev/media[0-9]*", 0, NULL, &media) == 0) {
+        for (size_t i = 0; i < media.gl_pathc; i++) {
+            int fd = open(media.gl_pathv[i], O_RDONLY | O_CLOEXEC);
+            if (fd < 0) continue;
+            struct media_entity_desc csi = {0}, capture = {0};
+            struct media_entity_desc e = {.id = MEDIA_ENT_ID_FLAG_NEXT};
+            while (xioctl(fd, MEDIA_IOC_ENUM_ENTITIES, &e) == 0) {
+                if (!strcmp(e.name, "csi2")) csi = e;
+                if (!strcmp(e.name, "rp1-cfe-csi2_ch0")) capture = e;
+                e.id |= MEDIA_ENT_ID_FLAG_NEXT;
+            }
+            dev_t node = makedev(capture.dev.major, capture.dev.minor);
+            if (node && (!wanted || node == wanted) && csi.id && linked(fd, &csi, capture.id)) {
+                e = (struct media_entity_desc){.id = MEDIA_ENT_ID_FLAG_NEXT};
+                while (xioctl(fd, MEDIA_IOC_ENUM_ENTITIES, &e) == 0) {
+                    if (e.type == MEDIA_ENT_T_V4L2_SUBDEV_SENSOR && !strncmp(e.name, "genx320 ", 8) &&
+                        linked(fd, &e, csi.id)) {
+                        *video = node;
+                        *sensor = makedev(e.dev.major, e.dev.minor);
+                        matches++;
+                    }
+                    e.id |= MEDIA_ENT_ID_FLAG_NEXT;
+                }
+            }
+            close(fd);
+        }
+    }
+    globfree(&media);
+    return matches;
 }
 
 /* Read / write one control through the extended API (works for 64-bit controls like erc_rate). */
@@ -276,8 +329,7 @@ static void dump_controls(FILE *f, int sfd) {
 typedef struct {
     uint32_t seq;
     int64_t mono_ns, wall_ms;
-    uint64_t offset;        /* byte offset of this buffer's data in events.raw */
-    uint32_t length;        /* bytes written (0 if dropped because the queue was full) */
+    uint32_t length;
     uint64_t events;
     int64_t first_time_us, last_time_us;
 } index_rec_t;
@@ -292,58 +344,138 @@ static struct {
     int done;
 } Q = {.mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER};
 
-/* Returns 0 if queued, -1 if there was no room (the caller counts an overflow). */
+/* Returns 0 if queued, 1 if only a zero-length index row fit, or -1 if even the index was full. */
 static int queue_push(const uint8_t *src, size_t len, const index_rec_t *rec) {
     pthread_mutex_lock(&Q.mu);
-    if (Q.cap - Q.used < len || Q.iused == INDEX_CAP) {
+    if (Q.iused == INDEX_CAP) {
         pthread_mutex_unlock(&Q.mu);
         return -1;
     }
+    int dropped = Q.cap - Q.used < len;
+    if (dropped) len = 0;
     size_t first = len < Q.cap - Q.head ? len : Q.cap - Q.head;
     memcpy(Q.data + Q.head, src, first);
     memcpy(Q.data, src + first, len - first);
     Q.head = (Q.head + len) % Q.cap;
     Q.used += len;
     Q.idx[Q.ihead] = *rec;
+    Q.idx[Q.ihead].length = (uint32_t)len;
+    if (dropped) {
+        Q.idx[Q.ihead].events = 0;
+        Q.idx[Q.ihead].first_time_us = Q.idx[Q.ihead].last_time_us = -1;
+    }
     Q.ihead = (Q.ihead + 1) % INDEX_CAP;
     Q.iused++;
     pthread_cond_signal(&Q.cv);
     pthread_mutex_unlock(&Q.mu);
+    return dropped;
+}
+
+typedef struct {
+    FILE *raw, *csv;
+    _Atomic uint64_t written;
+    _Atomic int error;
+    off_t raw_end, csv_end;
+} writer_t;
+
+static int write_all(int fd, const void *data, size_t len) {
+    const uint8_t *p = data;
+    while (len) {
+        ssize_t n = write(fd, p, len);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return n < 0 ? errno : EIO;
+        p += n;
+        len -= (size_t)n;
+    }
     return 0;
 }
 
-typedef struct { FILE *raw, *csv; uint64_t written; int error; } writer_t;
-
 static void *writer_main(void *arg) {
     writer_t *w = arg;
+    int raw = fileno(w->raw), csv = fileno(w->csv);
     for (;;) {
         pthread_mutex_lock(&Q.mu);
-        while (!Q.used && !Q.iused && !Q.done) pthread_cond_wait(&Q.cv, &Q.mu);
-        if (!Q.used && !Q.iused && Q.done) { pthread_mutex_unlock(&Q.mu); break; }
-        size_t n = Q.used < Q.cap - Q.tail ? Q.used : Q.cap - Q.tail;   /* contiguous part */
-        const uint8_t *p = Q.data + Q.tail;
-        size_t ni = Q.iused;
-        size_t it = Q.itail;
+        while (!Q.iused && !Q.done) pthread_cond_wait(&Q.cv, &Q.mu);
+        if (!Q.iused) { pthread_mutex_unlock(&Q.mu); break; }
+        index_rec_t r = Q.idx[Q.itail];
+        size_t tail = Q.tail;
+        size_t first = r.length < Q.cap - tail ? r.length : Q.cap - tail;
         pthread_mutex_unlock(&Q.mu);
 
-        if (n && w->raw && fwrite(p, 1, n, w->raw) != n) w->error = errno ? errno : EIO;
-        w->written += n;
-        for (size_t k = 0; k < ni; k++) {
-            const index_rec_t *r = &Q.idx[(it + k) % INDEX_CAP];
-            if (w->csv)
-                fprintf(w->csv, "%u,%lld,%lld,%llu,%u,%llu,%lld,%lld\n", r->seq, (long long)r->mono_ns,
-                        (long long)r->wall_ms, (unsigned long long)r->offset, r->length,
-                        (unsigned long long)r->events, (long long)r->first_time_us, (long long)r->last_time_us);
+        char line[256];
+        int n = snprintf(line, sizeof line, "%u,%lld,%lld,%llu,%u,%llu,%lld,%lld\n", r.seq, (long long)r.mono_ns,
+                         (long long)r.wall_ms, (unsigned long long)w->raw_end, r.length,
+                         (unsigned long long)r.events, (long long)r.first_time_us, (long long)r.last_time_us);
+        int error = n < 0 || n >= (int)sizeof line ? EIO : write_all(raw, Q.data + tail, first);
+        if (!error) error = write_all(raw, Q.data, r.length - first);
+        if (!error) error = write_all(csv, line, (size_t)n);
+        if (error) {
+            if (ftruncate(raw, w->raw_end) != 0) perror("error: truncate events.raw");
+            if (ftruncate(csv, w->csv_end) != 0) perror("error: truncate frames.csv");
+            w->error = error;
+            return NULL;
         }
+        w->raw_end += r.length;
+        w->csv_end += n;
+        w->written += r.length;
 
         pthread_mutex_lock(&Q.mu);
-        Q.tail = (Q.tail + n) % Q.cap;
-        Q.used -= n;
-        Q.itail = (Q.itail + ni) % INDEX_CAP;
-        Q.iused -= ni;
+        Q.tail = (Q.tail + r.length) % Q.cap;
+        Q.used -= r.length;
+        Q.itail = (Q.itail + 1) % INDEX_CAP;
+        Q.iused--;
         pthread_mutex_unlock(&Q.mu);
     }
     return NULL;
+}
+
+static int storage_error(int error) { return error == ENOSPC || error == EDQUOT; }
+
+static int open_output(writer_t *w, const char *dir) {
+    char raw[1024], csv[1024];
+    snprintf(raw, sizeof raw, "%s/events.raw", dir);
+    snprintf(csv, sizeof csv, "%s/frames.csv", dir);
+    w->raw = fopen(raw, "wbx");
+    if (!w->raw) return errno;
+    w->csv = fopen(csv, "wx");
+    if (w->csv) return 0;
+    int error = errno;
+    fclose(w->raw);
+    if (unlink(raw) != 0) perror("error: remove unpaired events.raw");
+    return error;
+}
+
+static uint32_t sequence_gap(int64_t previous, uint32_t sequence) {
+    uint32_t delta = sequence - (uint32_t)previous;
+    return previous >= 0 && delta > 1 && delta < (1U << 31) ? delta - 1 : 0;
+}
+
+typedef struct {
+    int64_t at;
+    uint64_t events, bytes;
+} status_sample_t;
+
+static int write_status(const char *path, const char *tmp, evt_format_t fmt, int64_t start, int64_t now,
+                        int recording, uint64_t frames, uint64_t events, uint64_t written, uint64_t dropped,
+                        uint64_t overflows, long long erc, status_sample_t *prev, const char *stop_reason, int result) {
+    double dt = (now - prev->at) / 1e9;
+    double eps = dt > 0 && !stop_reason ? (events - prev->events) / dt : 0;
+    double mbps = dt > 0 && !stop_reason ? (written - prev->bytes) / dt / 1e6 : 0;
+    FILE *f = fopen(tmp, "w");
+    if (!f) return -1;
+    fprintf(f, "{\"recording\": %s, \"format\": \"%s\", \"elapsed_s\": %.1f, \"buffers\": %llu, "
+               "\"events\": %llu, \"events_per_s\": %.0f, \"mb_per_s\": %.3f, \"mb_written\": %.1f, "
+               "\"dropped\": %llu, \"queue_full\": %llu, \"erc\": %lld",
+            recording ? "true" : "false", evt_format_name(fmt), (now - start) / 1e9,
+            (unsigned long long)frames, (unsigned long long)events, eps, mbps, written / 1e6,
+            (unsigned long long)dropped, (unsigned long long)overflows, erc);
+    if (stop_reason) fprintf(f, ", \"stop_reason\": \"%s\", \"exit_code\": %d", stop_reason, result);
+    fputs("}\n", f);
+    int ok = !ferror(f);
+    if (fclose(f) != 0) ok = 0;
+    if (!ok || rename(tmp, path) != 0) return -1;
+    *prev = (status_sample_t){.at = now, .events = events, .bytes = written};
+    return 0;
 }
 
 /* ------------------------------------------------------------------ main */
@@ -352,8 +484,9 @@ static void usage(const char *argv0) {
             "usage: %s -o DIR [options]   |   %s -l --view FILE\n"
             "  -o DIR             output folder (created)\n"
             "  -s SECONDS         stop after this many seconds (default: until Ctrl+C / SIGTERM)\n"
-            "  -d DEVICE          capture device (default /dev/video0)\n"
-            "  -f FMT             auto|evt21|evt3|evt2: format of the data (auto = read the camera)\n"
+            "  -d DEVICE          override discovery of the GenX320 capture node\n"
+            "  -f FMT             auto|evt21|evt3|evt2: auto reads the linked GenX320's format\n"
+            "                     Use -d with an explicit -f for a verified GenX320 outside that route.\n"
             "  --set-format FMT   switch the camera to evt21|evt3|evt2 before streaming\n"
             "  --view FILE        live view: 30 times/s, write a picture of the events since the last one to FILE\n"
             "                     (e.g. /dev/shm/...; 32-byte header + 320x320 bytes, see the top of evtget.c)\n"
@@ -369,12 +502,13 @@ static void usage(const char *argv0) {
             "  --roi X,Y,W,H      region of interest: only events from this window (X+W and Y+H at most 319); --roi off = whole sensor\n"
             "  --roni             with --roi: drop the events inside the window instead (region of non-interest)\n"
             "  -q                 quiet\n"
-            "  -H, -w PORT        accepted for the dashboard; ignored\n",
+            "  -H, -w PORT        accepted for the dashboard; ignored\n"
+            "Exit codes: 0 clean; 1 failure; 2 wrong options; 3 data dropped; 4 camera missing or busy; 5 low storage.\n",
             argv0, argv0);
 }
 
 int main(int argc, char **argv) {
-    const char *dev = "/dev/video0", *outdir = NULL, *preview = NULL, *fmt_arg = "auto", *set_fmt = NULL, *status_path = NULL;
+    const char *dev = NULL, *outdir = NULL, *preview = NULL, *fmt_arg = "auto", *set_fmt = NULL, *status_path = NULL;
     const char *view_path = NULL;
     double seconds = 0, min_free_gb = 2.0, view_fps = 30.0;
     int live_only = 0, quiet = 0, header = 1, nbufs = 8;
@@ -422,32 +556,98 @@ int main(int argc, char **argv) {
         }
     }
     if (!live_only && !outdir) { usage(argv[0]); return 2; }
+    if (!(seconds >= 0 && seconds < (double)INT64_MAX / 1e9) || !isfinite(min_free_gb) || min_free_gb < 0 ||
+        ring_mb > (SIZE_MAX >> 20) || erc_req == LLONG_MAX) {
+        fprintf(stderr, "error: duration, free space threshold, queue size or rate cap out of range\n");
+        return 2;
+    }
     if (nbufs < 2 || nbufs > MAX_BUFS) nbufs = 8;
     if (!(view_fps >= 1 && view_fps <= 120)) { fprintf(stderr, "error: --view-fps must be between 1 and 120\n"); return 2; }
     if (ring_mb < 16) ring_mb = 16;
     if (roi_arg && strcmp(roi_arg, "off")) {
         char extra;
         if (sscanf(roi_arg, "%u,%u,%u,%u%c", &roi_x, &roi_y, &roi_w, &roi_h, &extra) != 4 || !roi_w || !roi_h ||
-            roi_x + roi_w > (unsigned)(SENSOR_W - 1) || roi_y + roi_h > (unsigned)(SENSOR_H - 1)) {
+            roi_w >= SENSOR_W || roi_h >= SENSOR_H || roi_x >= SENSOR_W - roi_w || roi_y >= SENSOR_H - roi_h) {
             fprintf(stderr, "error: --roi wants X,Y,W,H with W and H at least 1, X+W and Y+H at most %d, or 'off'; got '%s'\n", SENSOR_W - 1, roi_arg);
             return 2;
         }
         roi_on = 1;
     }
 
-    /* --- camera format: set it (optional) and find out what it is --- */
-    char subdev[64] = "";
-    uint32_t fmt_id = 0;
-    int sfd = find_subdev(subdev, sizeof subdev, &fmt_id);
-    evt_format_t fmt = EVT_FMT_EVT21;
-    if (set_fmt) {
-        evt_format_t want;
-        if (evt_format_from_string(set_fmt, &want)) { fprintf(stderr, "error: unknown format '%s'\n", set_fmt); return 2; }
-        struct v4l2_control ctl = {.id = fmt_id, .value = (int)want};
-        if (sfd < 0 || xioctl(sfd, VIDIOC_S_CTRL, &ctl)) {
-            fprintf(stderr, "error: cannot set evt_format=%d on %s: %s\n", (int)want, sfd < 0 ? "(no sub-device)" : subdev, strerror(errno));
-            return 1;
+    int auto_fmt = !strcmp(fmt_arg, "auto");
+    evt_format_t fmt, want;
+    if ((!auto_fmt && evt_format_from_string(fmt_arg, &fmt)) ||
+        (set_fmt && evt_format_from_string(set_fmt, &want))) {
+        fprintf(stderr, "error: use evt21, evt3 or evt2 for an explicit event format\n");
+        return 2;
+    }
+    if (set_fmt && !auto_fmt && want != fmt) {
+        fprintf(stderr, "error: -f and --set-format disagree\n");
+        return 2;
+    }
+
+    /* --- identify the capture path before touching any sensor controls --- */
+    dev_t node = dev ? device_number(dev) : 0, sensor = 0;
+    if (dev && !node) { fprintf(stderr, "error: %s is not an available character device\n", dev); return 4; }
+    int matches = find_camera(node, &node, &sensor);
+    char detected[64];
+    if (matches > 1 || (!matches && (!dev || auto_fmt))) {
+        fprintf(stderr, "error: %s\n", matches > 1 ? "multiple GenX320 routes found; select a capture node with -d" :
+                "no enabled GenX320 capture route found; run rp5_setup_v4l.sh or supply a verified -d and explicit -f");
+        return 4;
+    }
+    if (!dev) {
+        if (!device_path("/dev/video[0-9]*", node, detected, sizeof detected)) {
+            fprintf(stderr, "error: GenX320 capture node is unavailable\n");
+            return 4;
         }
+        dev = detected;
+    }
+    int fd = open(dev, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        int e = errno;
+        fprintf(stderr, "error: open %s: %s\n", dev, strerror(e));
+        return e == ENOENT || e == ENODEV || e == ENXIO || e == EBUSY ? 4 : 1;
+    }
+    struct stat st;
+    if (fstat(fd, &st) || !S_ISCHR(st.st_mode) || st.st_rdev != node) {
+        fprintf(stderr, "error: capture device changed while opening %s\n", dev);
+        return 4;
+    }
+    struct v4l2_capability cap = {0};
+    if (xioctl(fd, VIDIOC_QUERYCAP, &cap)) { fprintf(stderr, "error: %s is not a V4L2 device\n", dev); return 1; }
+    uint32_t caps = (cap.capabilities & V4L2_CAP_DEVICE_CAPS) ? cap.device_caps : cap.capabilities;
+    int mplane = !(caps & V4L2_CAP_VIDEO_CAPTURE) && (caps & V4L2_CAP_VIDEO_CAPTURE_MPLANE);
+    enum v4l2_buf_type btype = mplane ? V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE : V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    if (!(caps & V4L2_CAP_STREAMING) || !((caps & V4L2_CAP_VIDEO_CAPTURE) || mplane)) {
+        fprintf(stderr, "error: %s cannot stream video capture\n", dev);
+        return 1;
+    }
+    struct v4l2_format capture_fmt = {.type = btype};
+    if (xioctl(fd, VIDIOC_G_FMT, &capture_fmt)) { perror("error: G_FMT"); return 1; }
+    const struct v4l2_pix_format *pix = &capture_fmt.fmt.pix;
+    const struct v4l2_pix_format_mplane *mp = &capture_fmt.fmt.pix_mp;
+    uint32_t width = mplane ? mp->width : pix->width, height = mplane ? mp->height : pix->height;
+    uint32_t fourcc = mplane ? mp->pixelformat : pix->pixelformat;
+    uint32_t stride = mplane ? mp->plane_fmt[0].bytesperline : pix->bytesperline;
+    uint32_t image_bytes = mplane ? mp->plane_fmt[0].sizeimage : pix->sizeimage;
+    if ((mplane && mp->num_planes != 1) || fourcc != V4L2_PIX_FMT_GREY || !width || !height ||
+        stride != width || (uint64_t)width * height > image_bytes) {
+        fprintf(stderr, "error: %s needs single-plane, tightly packed GREY capture; check rp5_setup_v4l.sh\n", dev);
+        return 1;
+    }
+
+    char subdev[64] = "";
+    int sfd = device_path("/dev/v4l-subdev[0-9]*", sensor, subdev, sizeof subdev) ? open(subdev, O_RDWR | O_CLOEXEC) : -1;
+    if (sfd >= 0 && (fstat(sfd, &st) || !S_ISCHR(st.st_mode) || st.st_rdev != sensor)) {
+        close(sfd);
+        sfd = -1;
+    }
+    if (sfd < 0) subdev[0] = '\0';
+    uint32_t fmt_id = 0, fmt_type;
+    if (set_fmt && (ctrl_find(sfd, "evt_format", &fmt_id, &fmt_type) || ctrl_set(sfd, fmt_id, fmt_type, want))) {
+        fprintf(stderr, "error: cannot set evt_format on the linked GenX320 sub-device\n");
+        return 1;
     }
     for (int k = 0; k < nctrls; k++) {
         char name[64];
@@ -464,31 +664,23 @@ int main(int argc, char **argv) {
         roi_status = roi_apply(sfd, roi_on, roi_x, roi_y, roi_w, roi_h, roni);
         if (!quiet || strncmp(roi_status, "failed", 6) == 0) fprintf(stderr, "evtget: region of interest %s: %s\n", roi_arg, roi_status);
     }
-    if (!strcmp(fmt_arg, "auto")) {
-        struct v4l2_control ctl = {.id = fmt_id};
-        if (sfd >= 0 && xioctl(sfd, VIDIOC_G_CTRL, &ctl) == 0 && ctl.value >= 0 && ctl.value <= 2) fmt = (evt_format_t)ctl.value;
-        else fprintf(stderr, "warn: could not read the camera's evt_format; assuming EVT21 (use -f)\n");
-    } else if (evt_format_from_string(fmt_arg, &fmt)) {
-        fprintf(stderr, "error: unknown format '%s'\n", fmt_arg);
-        return 2;
-    }
-
-    /* --- capture device --- */
-    int fd = open(dev, O_RDWR | O_NONBLOCK);
-    if (fd < 0) { fprintf(stderr, "error: open %s: %s\n", dev, strerror(errno)); return 1; }
-    struct v4l2_capability cap;
-    memset(&cap, 0, sizeof cap);
-    if (xioctl(fd, VIDIOC_QUERYCAP, &cap)) { fprintf(stderr, "error: %s is not a V4L2 device\n", dev); return 1; }
-    uint32_t caps = (cap.capabilities & V4L2_CAP_DEVICE_CAPS) ? cap.device_caps : cap.capabilities;
-    int mplane = !(caps & V4L2_CAP_VIDEO_CAPTURE) && (caps & V4L2_CAP_VIDEO_CAPTURE_MPLANE);
-    enum v4l2_buf_type btype = mplane ? V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE : V4L2_BUF_TYPE_VIDEO_CAPTURE;
-    if (!(caps & V4L2_CAP_STREAMING) || !((caps & V4L2_CAP_VIDEO_CAPTURE) || mplane)) {
-        fprintf(stderr, "error: %s cannot stream video capture\n", dev);
-        return 1;
+    if (auto_fmt || set_fmt) {
+        int64_t value;
+        int readable = !ctrl_find(sfd, "evt_format", &fmt_id, &fmt_type) && !ctrl_get(sfd, fmt_id, fmt_type, &value);
+        if (auto_fmt && (!readable || value < EVT_FMT_EVT2 || value > EVT_FMT_EVT3)) {
+            fprintf(stderr, "error: cannot read a supported evt_format on the linked GenX320; use -f with the known format\n");
+            return 1;
+        }
+        if (set_fmt && readable && value != (int64_t)want) {
+            fprintf(stderr, "error: GenX320 evt_format did not match --set-format after configuration\n");
+            return 1;
+        }
+        if (auto_fmt) fmt = (evt_format_t)value;
     }
 
     struct v4l2_requestbuffers req = {.count = (uint32_t)nbufs, .type = btype, .memory = V4L2_MEMORY_MMAP};
-    if (xioctl(fd, VIDIOC_REQBUFS, &req) || req.count < 2) { fprintf(stderr, "error: REQBUFS: %s (camera busy?)\n", strerror(errno)); return 1; }
+    if (xioctl(fd, VIDIOC_REQBUFS, &req)) { int e = errno; fprintf(stderr, "error: REQBUFS: %s\n", strerror(e)); return e == EBUSY ? 4 : 1; }
+    if (req.count < 2 || req.count > MAX_BUFS) { fprintf(stderr, "error: unexpected buffer count %u\n", req.count); return 1; }
     void *bufp[MAX_BUFS];
     size_t bufl[MAX_BUFS];
     size_t frame_bytes = 0;
@@ -501,6 +693,10 @@ int main(int argc, char **argv) {
         if (mplane) { b.m.planes = pl; b.length = 1; }
         if (xioctl(fd, VIDIOC_QUERYBUF, &b)) { fprintf(stderr, "error: QUERYBUF: %s\n", strerror(errno)); return 1; }
         bufl[i] = mplane ? pl[0].length : b.length;
+        if (b.index != i || (mplane && b.length != 1) || bufl[i] < image_bytes) {
+            fprintf(stderr, "error: invalid QUERYBUF metadata for buffer %u\n", i);
+            return 1;
+        }
         off_t off = mplane ? pl[0].m.mem_offset : b.m.offset;
         bufp[i] = mmap(NULL, bufl[i], PROT_READ | PROT_WRITE, MAP_SHARED, fd, off);
         if (bufp[i] == MAP_FAILED) { fprintf(stderr, "error: mmap: %s\n", strerror(errno)); return 1; }
@@ -511,17 +707,35 @@ int main(int argc, char **argv) {
     /* --- output files --- */
     writer_t W = {0};
     char path[1024];
+    char status_tmp[1100];
+    if (status_path) snprintf(status_tmp, sizeof status_tmp, "%s.tmp", status_path);
     uint64_t header_len = 0;
     if (!live_only) {
+        if (!*outdir || strlen(outdir) >= sizeof path - sizeof "/frames.csv") {
+            fprintf(stderr, "error: invalid output directory path\n");
+            return 2;
+        }
         if (mkdir_p(outdir)) { fprintf(stderr, "error: mkdir %s: %s\n", outdir, strerror(errno)); return 1; }
-        snprintf(path, sizeof path, "%s/events.raw", outdir);
-        W.raw = fopen(path, "wb");
-        snprintf(path, sizeof path, "%s/frames.csv", outdir);
-        W.csv = fopen(path, "w");
-        if (!W.raw || !W.csv) { fprintf(stderr, "error: cannot create files in %s\n", outdir); return 1; }
-        setvbuf(W.raw, NULL, _IOFBF, 4 << 20);
-        fprintf(W.csv, "seq,mono_ns,wall_ms,offset,length,events,first_sensor_us,last_sensor_us\n");
-        if (header) {
+        struct statvfs vf;
+        if (statvfs(outdir, &vf) != 0) { perror("error: check free space"); return 1; }
+        if ((double)vf.f_bavail * vf.f_frsize < min_free_gb * 1e9) {
+            fprintf(stderr, "error: free space below --min-free-gb\n");
+            if (status_path) {
+                int64_t now = now_ns(CLOCK_MONOTONIC);
+                status_sample_t sample = {.at = now};
+                if (write_status(status_path, status_tmp, fmt, now, now, 0, 0, 0, 0, 0, 0, erc_req, &sample, "low_disk", 5))
+                    perror("error: save final status");
+            }
+            return 5;
+        }
+        Q.cap = ring_mb << 20;
+        Q.data = malloc(Q.cap);
+        Q.idx = calloc(INDEX_CAP, sizeof(index_rec_t));
+        if (!Q.data || !Q.idx) { fprintf(stderr, "error: out of memory for the write queue\n"); return 1; }
+        int e = open_output(&W, outdir);
+        if (e) { fprintf(stderr, "error: create events.raw and frames.csv: %s\n", strerror(e)); return storage_error(e) ? 5 : 1; }
+        if (fputs("seq,mono_ns,wall_ms,offset,length,events,first_sensor_us,last_sensor_us\n", W.csv) == EOF) e = errno;
+        if (!e && header) {
             time_t t = time(NULL);
             char date[32];
             strftime(date, sizeof date, "%Y-%m-%d %H:%M:%S", localtime(&t));
@@ -529,15 +743,18 @@ int main(int argc, char **argv) {
                             "%% date %s\n%% evt %s\n%% format %s;height=320;width=320\n%% geometry 320x320\n"
                             "%% camera_integrator_name Prophesee\n%% sensor_name GenX320\n%% recorder evtget %s\n%% end\n",
                             date, evt_format_version(fmt), evt_format_name(fmt), EVTGET_VERSION);
-            header_len = n > 0 ? (uint64_t)n : 0;
+            if (n < 0) e = errno;
         }
+        if (fflush(W.raw) != 0 && !e) e = errno;
+        if (fflush(W.csv) != 0 && !e) e = errno;
+        W.raw_end = ftello(W.raw);
+        if (W.raw_end < 0 && !e) e = errno;
+        W.csv_end = ftello(W.csv);
+        if (W.csv_end < 0 && !e) e = errno;
+        if (e) { fprintf(stderr, "error: write output headers: %s\n", strerror(e)); return storage_error(e) ? 5 : 1; }
+        header_len = (uint64_t)W.raw_end;
     }
-    Q.cap = ring_mb << 20;
-    Q.data = malloc(Q.cap);
-    Q.idx = calloc(INDEX_CAP, sizeof(index_rec_t));
-    if (!Q.data || !Q.idx) { fprintf(stderr, "error: out of memory for the write queue\n"); return 1; }
     pthread_t wt;
-    pthread_create(&wt, NULL, writer_main, &W);
 
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
@@ -555,7 +772,16 @@ int main(int argc, char **argv) {
     char throttled_start[64];
     read_cmd(throttled_cmd, throttled_start, sizeof throttled_start);
 
-    if (xioctl(fd, VIDIOC_STREAMON, &btype)) { fprintf(stderr, "error: STREAMON: %s (run rp5_setup_v4l.sh?)\n", strerror(errno)); return 1; }
+    if (xioctl(fd, VIDIOC_STREAMON, &btype)) {
+        int e = errno;
+        fprintf(stderr, "error: STREAMON: %s (run rp5_setup_v4l.sh?)\n", strerror(e));
+        return e == EBUSY || e == ENODEV ? 4 : 1;
+    }
+    if (!live_only && pthread_create(&wt, NULL, writer_main, &W)) {
+        fprintf(stderr, "error: cannot start event writer\n");
+        xioctl(fd, VIDIOC_STREAMOFF, &btype);
+        return 1;
+    }
     const int64_t start_mono = now_ns(CLOCK_MONOTONIC), start_wall = now_ns(CLOCK_REALTIME);
     const char *erc_status = "not requested";
     if (erc_req >= 0) {
@@ -577,17 +803,16 @@ int main(int argc, char **argv) {
 
     uint64_t frames = 0, events = 0, payload = 0, dropped = 0, overflows = 0, bad_ts = 0, empty_polls = 0;
     int64_t last_seq = -1, last_preview = 0, last_status = start_mono, last_disk = 0;
-    int64_t sensor_wrap = 0, prev_sensor_raw = -1;
+    evt_clock_t sensor_clock = {.high = -1, .last = -1};
     const char *stop_reason = "signal";
-    char preview_tmp[1100], status_tmp[1100];
+    char preview_tmp[1100];
     if (preview) snprintf(preview_tmp, sizeof preview_tmp, "%s.tmp", preview);
-    if (status_path) snprintf(status_tmp, sizeof status_tmp, "%s.tmp", status_path);
     /* preview: concatenate the valid data of every buffer since the last write (capped) */
     const size_t pv_cap = 8u << 20;
     uint8_t *pv = preview ? malloc(pv_cap) : NULL;
     size_t pv_len = 0;
-    int64_t last_status_file = start_mono;
-    uint64_t ev_at_last_status = 0, pay_at_last_status = 0;
+    status_sample_t status = {.at = start_mono};
+    int64_t last_status_attempt = 0;
     /* view: paint every buffer's events into one picture; write it and start a new one view_fps times a second */
     char view_tmp[1100];
     evt_view_t view = {0};
@@ -597,23 +822,45 @@ int main(int argc, char **argv) {
     if (view_path) {
         snprintf(view_tmp, sizeof view_tmp, "%s.tmp", view_path);
         uint8_t *px = malloc((size_t)SENSOR_W * SENSOR_H);
-        if (!px) { fprintf(stderr, "error: out of memory for the live view\n"); return 1; }
-        evt_view_init(&view, px, SENSOR_W, SENSOR_H);
+        if (px) evt_view_init(&view, px, SENSOR_W, SENSOR_H);
     }
-
-    while (!g_stop) {
+    int allocation_failed = (view_path && !view.pix) || (preview && !pv);
+    if (allocation_failed) { fprintf(stderr, "error: out of memory for the live preview\n"); stop_reason = "capture_error"; }
+    while (!g_stop && !allocation_failed) {
         int64_t now = now_ns(CLOCK_MONOTONIC);
+        if (status_path && (!last_status_attempt || now - last_status_attempt >= 1000000000LL)) {
+            if (write_status(status_path, status_tmp, fmt, start_mono, now, !live_only, frames, events,
+                             W.written, dropped, overflows, erc_req, &status, NULL, 0) && !last_status_attempt)
+                perror("error: save status");
+            last_status_attempt = now;
+        }
+        if (!quiet && now - last_status > 5000000000LL) {
+            double secs = (now - start_mono) / 1e9;
+            fprintf(stderr, "evtget: %.0f s  %llu buffers  %.2f M events/s  %.2f MB/s  dropped %llu  queue-full %llu\n", secs,
+                    (unsigned long long)frames, events / secs / 1e6, W.written / secs / 1e6,
+                    (unsigned long long)dropped, (unsigned long long)overflows);
+            last_status = now;
+        }
         if (seconds > 0 && now - start_mono >= (int64_t)(seconds * 1e9)) { stop_reason = "time_limit"; break; }
         if (!live_only && now - last_disk > 1000000000LL) {
             struct statvfs vf;
             last_disk = now;
-            if (statvfs(outdir, &vf) == 0 && (double)vf.f_bavail * vf.f_frsize < min_free_gb * 1e9) { stop_reason = "low_disk"; break; }
+            if (statvfs(outdir, &vf) != 0) { perror("error: check free space"); stop_reason = "storage_check_error"; break; }
+            if ((double)vf.f_bavail * vf.f_frsize < min_free_gb * 1e9) { stop_reason = "low_disk"; break; }
         }
         if (W.error) { stop_reason = "write_error"; break; }
 
         struct pollfd pfd = {.fd = fd, .events = POLLIN};
         int pr = poll(&pfd, 1, 200);
-        if (pr <= 0) { if (pr == 0 && ++empty_polls == 25) fprintf(stderr, "warn: no camera data for 5 s\n"); continue; }
+        if (pr < 0 && errno == EINTR) continue;
+        if (pr < 0) { perror("error: poll"); stop_reason = "capture_error"; break; }
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            fprintf(stderr, "error: capture poll events 0x%x\n", pfd.revents);
+            stop_reason = "capture_error";
+            break;
+        }
+        if (pr == 0) { if (++empty_polls == 25) fprintf(stderr, "warn: no camera data for 5 s\n"); continue; }
+        if (!(pfd.revents & POLLIN)) continue;
         empty_polls = 0;
 
         struct v4l2_buffer b;
@@ -628,36 +875,42 @@ int main(int argc, char **argv) {
             stop_reason = "capture_error";
             break;
         }
-        const int64_t mono_after = now_ns(CLOCK_MONOTONIC), wall_after = now_ns(CLOCK_REALTIME);
-        const uint8_t *data = bufp[b.index];
-        size_t used = mplane ? pl[0].bytesused : b.bytesused;
-        int64_t buf_ns = (int64_t)b.timestamp.tv_sec * 1000000000LL + (int64_t)b.timestamp.tv_usec * 1000LL;
-        if ((b.flags & V4L2_BUF_FLAG_TIMESTAMP_MASK) != V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC || buf_ns <= 0) { bad_ts++; buf_ns = mono_after; }
-        if (last_seq >= 0 && b.sequence > (uint32_t)last_seq + 1) dropped += b.sequence - (uint32_t)last_seq - 1;
+        dropped += sequence_gap(last_seq, b.sequence);
         last_seq = b.sequence;
+        if (b.index >= req.count || (mplane && b.length != 1)) {
+            fprintf(stderr, "error: invalid DQBUF metadata for buffer %u\n", b.index);
+            stop_reason = "capture_error";
+            break;
+        }
+        const int64_t mono_after = now_ns(CLOCK_MONOTONIC), wall_after = now_ns(CLOCK_REALTIME);
+        size_t offset = mplane ? pl[0].data_offset : 0;
+        size_t used = mplane ? pl[0].bytesused : b.bytesused;
+        if (used > bufl[b.index] || offset > used || (used - offset) % evt_word_size(fmt) ||
+            (b.flags & V4L2_BUF_FLAG_ERROR)) {
+            dropped++;
+            if (xioctl(fd, VIDIOC_QBUF, &b)) { perror("error: QBUF"); stop_reason = "capture_error"; break; }
+            continue;
+        }
+        const uint8_t *data = (const uint8_t *)bufp[b.index] + offset;
+        used -= offset;
+        int64_t buf_ns = 0;
+        if (b.timestamp.tv_sec >= 0 && b.timestamp.tv_sec <= mono_after / 1000000000LL &&
+            b.timestamp.tv_usec >= 0 && b.timestamp.tv_usec < 1000000)
+            buf_ns = (int64_t)b.timestamp.tv_sec * 1000000000LL + (int64_t)b.timestamp.tv_usec * 1000LL;
+        if ((b.flags & V4L2_BUF_FLAG_TIMESTAMP_MASK) != V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC ||
+            buf_ns <= 0 || buf_ns > mono_after) { bad_ts++; buf_ns = mono_after; }
 
         size_t valid = evt_valid_length(fmt, data, used);
         evt_scan_t s;
-        evt_scan(fmt, data, valid, &s);
-        /* The camera's time counter wraps (EVT3: every 2^24 us = 16.8 s; EVT2/2.1: 2^34 us).
-         * Unwrap it so frames.csv has one continuous sensor time per recording. */
-        if (s.first_time_us >= 0) {
-            const int64_t range = (fmt == EVT_FMT_EVT3) ? (1LL << 24) : (1LL << 34);
-            if (prev_sensor_raw >= 0 && s.first_time_us < prev_sensor_raw - range / 2) sensor_wrap += range;
-            s.first_time_us += sensor_wrap;
-            if (s.last_time_us + sensor_wrap < s.first_time_us - range / 2) sensor_wrap += range;  /* wrapped inside */
-            prev_sensor_raw = s.last_time_us;
-            s.last_time_us += sensor_wrap;
-        }
+        evt_scan_stream(fmt, &sensor_clock, data, valid, &s);
 
         index_rec_t rec = {.seq = b.sequence, .mono_ns = buf_ns,
                            .wall_ms = (wall_after - (mono_after - buf_ns)) / 1000000LL,
-                           .offset = header_len + payload, .length = (uint32_t)valid, .events = s.events,
+                           .events = s.events,
                            .first_time_us = s.first_time_us, .last_time_us = s.last_time_us};
         if (!live_only) {
             if (queue_push(data, valid, &rec)) {
                 overflows++;
-                rec.length = 0;
             } else {
                 payload += valid;
             }
@@ -669,9 +922,8 @@ int main(int argc, char **argv) {
         if (pv && mono_after - last_preview > 66000000LL) {
             FILE *pf = fopen(preview_tmp, "wb");
             if (pf) {
-                fwrite(pv, 1, pv_len, pf);
-                fclose(pf);
-                rename(preview_tmp, preview);
+                int ok = fwrite(pv, 1, pv_len, pf) == pv_len;
+                if (fclose(pf) == 0 && ok) rename(preview_tmp, preview);
             }
             pv_len = 0;
             last_preview = mono_after;
@@ -688,45 +940,34 @@ int main(int argc, char **argv) {
         }
         frames++;
         events += s.events;
-        if (status_path && mono_after - last_status_file > 1000000000LL) {
-            double dt = (mono_after - last_status_file) / 1e9;
-            FILE *sf = fopen(status_tmp, "w");
-            if (sf) {
-                fprintf(sf, "{\"recording\": %s, \"format\": \"%s\", \"elapsed_s\": %.1f, \"buffers\": %llu, "
-                            "\"events\": %llu, \"events_per_s\": %.0f, \"mb_per_s\": %.3f, \"mb_written\": %.1f, "
-                            "\"dropped\": %llu, \"queue_full\": %llu, \"erc\": %lld}\n",
-                        live_only ? "false" : "true", evt_format_name(fmt), (mono_after - start_mono) / 1e9,
-                        (unsigned long long)frames, (unsigned long long)events, (events - ev_at_last_status) / dt,
-                        (payload - pay_at_last_status) / dt / 1e6, payload / 1e6, (unsigned long long)dropped,
-                        (unsigned long long)overflows, erc_req);
-                fclose(sf);
-                rename(status_tmp, status_path);
-            }
-            last_status_file = mono_after;
-            ev_at_last_status = events;
-            pay_at_last_status = payload;
-        }
-        xioctl(fd, VIDIOC_QBUF, &b);
-
-        if (!quiet && mono_after - last_status > 5000000000LL) {
-            double secs = (mono_after - start_mono) / 1e9;
-            fprintf(stderr, "evtget: %.0f s  %llu buffers  %.2f M events/s  %.2f MB/s  dropped %llu  queue-full %llu\n", secs,
-                    (unsigned long long)frames, events / secs / 1e6, payload / secs / 1e6, (unsigned long long)dropped,
-                    (unsigned long long)overflows);
-            last_status = mono_after;
+        if (xioctl(fd, VIDIOC_QBUF, &b)) { perror("error: QBUF"); stop_reason = "capture_error"; break; }
+    }
+    if (xioctl(fd, VIDIOC_STREAMOFF, &btype)) {
+        perror("error: STREAMOFF");
+        if (strcmp(stop_reason, "low_disk")) stop_reason = "capture_error";
+    }
+    const int64_t stop_mono = now_ns(CLOCK_MONOTONIC), stop_wall = now_ns(CLOCK_REALTIME);
+    if (!live_only) {
+        pthread_mutex_lock(&Q.mu);
+        Q.done = 1;
+        pthread_cond_signal(&Q.cv);
+        pthread_mutex_unlock(&Q.mu);
+        pthread_join(wt, NULL);
+        FILE *files[] = {W.raw, W.csv};
+        for (size_t i = 0; i < sizeof files / sizeof *files; i++) {
+            int synced;
+            do { synced = fsync(fileno(files[i])); } while (synced != 0 && errno == EINTR);
+            if (synced != 0 && !W.error) W.error = errno;
+            if (fclose(files[i]) != 0 && !W.error) W.error = errno;
         }
     }
-    if (g_stop) stop_reason = "signal";
-
-    xioctl(fd, VIDIOC_STREAMOFF, &btype);
-    const int64_t stop_mono = now_ns(CLOCK_MONOTONIC), stop_wall = now_ns(CLOCK_REALTIME);
-    pthread_mutex_lock(&Q.mu);
-    Q.done = 1;
-    pthread_cond_signal(&Q.cv);
-    pthread_mutex_unlock(&Q.mu);
-    pthread_join(wt, NULL);
-    if (W.raw) { fflush(W.raw); fsync(fileno(W.raw)); fclose(W.raw); }
-    if (W.csv) { fflush(W.csv); fsync(fileno(W.csv)); fclose(W.csv); }
+    if (W.error) {
+        fprintf(stderr, "error: write recording: %s\n", strerror(W.error));
+        stop_reason = "write_error";
+    }
+    int result = !strcmp(stop_reason, "low_disk") || storage_error(W.error) ? 5 :
+                 W.error || !strcmp(stop_reason, "capture_error") || !strcmp(stop_reason, "storage_check_error") ? 1 :
+                 dropped || overflows ? 3 : 0;
 
     char throttled_end[64];
     read_cmd(throttled_cmd, throttled_end, sizeof throttled_end);
@@ -734,7 +975,10 @@ int main(int argc, char **argv) {
 
     if (!live_only) {
         snprintf(path, sizeof path, "%s/run.json", outdir);
-        FILE *j = fopen(path, "w");
+        char tmp[1100];
+        snprintf(tmp, sizeof tmp, "%s.tmp.%ld", path, (long)getpid());
+        FILE *j = fopen(tmp, "w");
+        int failed = !j;
         if (j) {
             fprintf(j, "{\n  \"tool\": \"evtget\",\n  \"version\": \"%s\",\n  \"device\": ", EVTGET_VERSION);
             json_str(j, dev);
@@ -768,11 +1012,23 @@ int main(int argc, char **argv) {
             fprintf(j, ",\n  \"camera_controls\": ");
             dump_controls(j, sfd);
             fprintf(j, "\n}\n");
-            fclose(j);
+            failed = ferror(j);
+            if (fclose(j) != 0) failed = 1;
+            if (!failed && rename(tmp, path) != 0) failed = 1;
+        }
+        if (failed) {
+            int e = errno;
+            perror("error: save run.json");
+            unlink(tmp);
+            if (result == 0 || result == 3) stop_reason = "metadata_error";
+            if (result != 5) result = storage_error(e) ? 5 : 1;
         }
     }
+    if (status_path && write_status(status_path, status_tmp, fmt, start_mono, stop_mono, 0, frames, events,
+                                    W.written, dropped, overflows, erc_req, &status, stop_reason, result))
+        perror("error: save final status");
     if (!quiet)
         fprintf(stderr, "evtget: stopped (%s) after %.1f s: %llu buffers, %llu events, %.1f MB, dropped %llu, queue-full %llu\n", stop_reason, dur,
-                (unsigned long long)frames, (unsigned long long)events, payload / 1e6, (unsigned long long)dropped, (unsigned long long)overflows);
-    return (dropped || overflows || W.error) ? 3 : 0;
+                (unsigned long long)frames, (unsigned long long)events, W.written / 1e6, (unsigned long long)dropped, (unsigned long long)overflows);
+    return result;
 }
