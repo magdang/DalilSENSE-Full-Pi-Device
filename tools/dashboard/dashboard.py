@@ -1811,6 +1811,7 @@ summary { min-height: var(--tap); padding: .65rem 0; cursor: pointer; }
 const $=id=>document.getElementById(id);
 let recording=false,starting=false,finalizing=false,online=false,lastSet='',savingSelection=false,action='',actionError='';
 let settingsTail=Promise.resolve(true),settingCount=0,settingFailed=false,pollRequest=null,pollVersion=0;
+let activeGroup=null,actionStatus=null;
 // Live views. Every frame comes with the time the camera took it (the Pi's clock). Frames wait a moment
 // (LIVE.delay) and are drawn on a steady clock, so uneven arrival over Wi-Fi does not show; both views use
 // the same clock, so they stay in step. LIVE.base = smallest (arrival time - camera time) seen = the fastest trip.
@@ -1891,15 +1892,18 @@ function fmtT(ms){if(!ms)return'';const d=new Date(ms),p=n=>String(n).padStart(2
  return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate())+' '+p(d.getHours())+':'+p(d.getMinutes())+':'+p(d.getSeconds());}
 function pill(id,text,cls){const e=$(id);if(e.textContent!==text)e.textContent=text;e.hidden=!text;e.className='pill'+(cls?' '+cls:'');}
 function stat(id,text,cls){const e=$(id);e.textContent=text;e.className='st'+(cls?' '+cls:'');}
-async function request(url,method='GET',timeout=4500){
- const ctl=window.AbortController?new AbortController():null;
+async function request(url,method='GET',timeout=4500,ctl=window.AbortController?new AbortController():null){
  let timer;
  try{return await Promise.race([
-  (async()=>{const r=await fetch(url,{method,signal:ctl?.signal,cache:'no-store'});return {ok:r.ok,data:await r.json()};})(),
-  new Promise(resolve=>{timer=setTimeout(()=>{if(ctl)ctl.abort();resolve({ok:false,data:{error:'Pi request timed out'}});},timeout);})
- ]);}catch(x){return {ok:false,data:{error:'No connection to the Pi'}};}finally{clearTimeout(timer);}
+  (async()=>{
+   const r=await fetch(url,{method,signal:ctl?.signal,cache:'no-store'});
+   try{return {ok:r.ok,data:await r.json()};}
+   catch(x){return {ok:false,lost:r.ok,data:{error:'Invalid reply from the Pi (HTTP '+r.status+')'}};}
+  })(),
+  new Promise(resolve=>{timer=setTimeout(()=>{resolve({ok:false,lost:true,data:{error:'Pi request timed out'}});ctl?.abort();},timeout);})
+ ]);}catch(x){return {ok:false,lost:true,data:{error:'No connection to the Pi'}};}finally{clearTimeout(timer);}
 }
-function post(url,timeout=30000){return request(url,'POST',timeout);}
+function post(url,timeout=30000,ctl){return request(url,'POST',timeout,ctl);}
 function queueSetting(save){
  if(!settingCount)settingFailed=false;
  settingCount++;
@@ -1931,8 +1935,17 @@ async function changeRecording(next){
  if(next==='start'&&pending)await settingsTail;
  if(next==='start'&&pending&&settingFailed){actionError='Recording was not started because a setting could not be saved.';}
  else{
-  const r=await post('/api/'+next,90000);
-  if(!r.ok||r.data.error)actionError=r.data.error||'Could not '+next+' recording.';
+  const ctl=window.AbortController?new AbortController():null;
+  const reply=post('/api/'+next,90000,ctl);
+  const outcome={group:activeGroup,version:pollVersion+1,reached:false};
+  const observed=new Promise(resolve=>{outcome.resolve=resolve;});
+  actionStatus=outcome;poll(true);
+  const r=await Promise.race([reply,observed]);
+  if(r===null)ctl?.abort();
+  else if(r.lost)await poll(true);
+  if(r&&(!r.ok||r.data?.error)&&(!r.lost||!outcome.reached))
+   actionError=r.data?.error||'Could not '+next+' recording.';
+  actionStatus=null;
  }
  action='';await poll(true);loadRecs();
  if(focused&&(document.activeElement===document.body||document.activeElement===button)){
@@ -2072,6 +2085,14 @@ async function readStatus(version){
   $('rec-time').textContent='';return;
  }
  const reconnect=!online;online=true;if(reconnect)loadRecs();
+ activeGroup=s.group;
+ if(actionStatus&&version>=actionStatus.version){
+  const previous=actionStatus.group;
+  // A fresh status can restore the controls even if the action's HTTP reply was lost.
+  const reached=action==='start'?s.mode==='recording'&&activeGroup&&activeGroup!==previous:
+   previous&&activeGroup===null&&(s.mode==='off'||s.mode==='live');
+  if(reached){actionStatus.reached=true;actionStatus.resolve(null);}
+ }
  const changed=recording!==(s.mode==='recording')||starting!==(s.mode==='starting')||finalizing!==(s.mode==='finalizing');
  starting=s.mode==='starting';
  recording=s.mode==='recording';finalizing=s.mode==='finalizing';if(changed)loadRecs();
