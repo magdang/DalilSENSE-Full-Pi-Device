@@ -1922,7 +1922,9 @@ function updateControls(){
 }
 async function changeRecording(next){
  if(action||!online)return;
- const button=$('btn-'+next),focused=document.activeElement===button;
+ const button=$('btn-'+next),active=document.activeElement,focused=active===button;
+ // Some browsers do not move focus to a tapped button. Commit the field before locking it.
+ if(next==='start'&&active?.matches('.fields input, .fields select'))active.blur();
  const pending=settingCount>0;
  action=next;actionError='';updateControls();
  pill('p-state',next==='start'?(pending?'Saving settings…':'Starting…'):'Saving…',next==='start'?'':'rec');
