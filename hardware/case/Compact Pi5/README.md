@@ -16,22 +16,39 @@ Three printed parts: **body**, **middle frame** and **sensor head**. The head ho
 Head and fit test: flat on the back, 0.2 mm layers, supports off. This version of the head (2026-12-28) is checked in the 3D model but **not
 printed yet**; an earlier one was printed and fits the case.
 
-**Screws in the head:** mux 4 × M3 × 6, IMU 4 × M2.5 × 6, thermal boards 12 × M2.5 (up to 14 mm long), all self-tapping; RGB camera 4 × M2 × 6 with
-nuts. Screw heads of the mux at most 2.4 mm high, of the IMU at most 2.0.
+**Screws in the head.** The mux uses 4 × M3 × 6, the IMU uses 4 × M2.5 × 6, and the thermal boards take 12 × M2.5 self-tapping
+screws. The thermal clearance check models an 8 mm shank with a simplified profile. The previously listed nominal 14 mm
+length is unverified. Check the actual screw, engagement and clearance to nearby parts on a printed head. The RGB camera
+uses 4 × M2 × 6 with nuts. Keep mux screw heads at most 2.4 mm high and IMU screw heads at most 2.0 mm high.
+
+The modeled IMU plug clears the Pi by itself and collides with the AI HAT+ 2.
+
+## Rebuild
+
+Run from this directory. Use a new output directory outside the repository.
+
+```sh
+work=$(mktemp -d)
+python3 -m venv "$work/venv"
+"$work/venv/bin/python" -m pip install manifold3d numpy pillow
+"$work/venv/bin/python" build_compact.py --output-dir "$work/compact"
+```
+
+The primary rebuild checks the body, middle frame, INSIDE head and fit coupons before exporting five STLs. These include
+the Pi and port fit coupon (`Compact Fit Test - print ready.stl`) and the INSIDE head coupon for the mux and IMU.
+It verifies each staged STL against its model and publishes the directory after every export succeeds.
 
 ## Change the head
 
-The head is not drawn by hand: [`inside_head.py`](inside_head.py) builds it. Change a number there and run it again. Don't edit the STL files, the
-script overwrites them.
+[`inside_head.py`](inside_head.py) builds the current head. After changing a dimension, use the same environment to rebuild just
+the head and its fit coupon, along with the preview pictures.
 
 ```sh
-python3 -m venv .venv
-.venv/bin/pip install manifold3d numpy pillow
-.venv/bin/python inside_head.py
+"$work/venv/bin/python" inside_head.py --output-dir "$work/head"
 ```
 
-It takes a few seconds, checks the new head, and writes both STL files and the pictures `renders/i1` to `i8`. If parts collide, a camera's view is
-blocked, a cable has no way through or something would print in mid-air, it stops, says what is wrong, and leaves the head's STL files as they were.
+Both rebuilds check head fit, cable paths, camera views and support-free printability at 0.2 mm layers. The head-only command
+also stages the eight images under `renders/` before publishing its output directory.
 
 The numbers are at the top of the script, in millimetres:
 
@@ -52,7 +69,8 @@ Then print the fit test before the whole head.
 
 | File | Use |
 | --- | --- |
-| `compact_case.py`, `build_compact.py` | Body and middle frame |
+| `compact_case.py` | Body and middle frame geometry |
+| `build_compact.py` | Full rebuild and validation with the INSIDE head |
 | `compact_head.py`, `minimal_head.py`, `thermal_head.py` | Older heads. `inside_head.py` uses parts of them, so keep them |
 | `print_check.py` | Finds plastic that would print in mid-air |
 | `Compact Sensor Head MINIMAL …` | Head with only the event and RGB cameras |

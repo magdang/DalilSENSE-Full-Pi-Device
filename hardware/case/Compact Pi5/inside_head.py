@@ -22,8 +22,13 @@ Both boards lie deep enough for their screws' heads to stay inside the head: the
 
 Print as it is: flat back on the bed, 0.2 mm layers, supports OFF (print_check.py).
 
-Run: python inside_head.py      (needs: pip install manifold3d numpy pillow)
+Run: python inside_head.py --output-dir /tmp/compact-head      (needs: pip install manifold3d numpy pillow)
 """
+import argparse
+from contextlib import contextmanager
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
 import numpy as np
 import manifold3d as m3
 
@@ -34,8 +39,8 @@ cc, ch, mh, pm = th.cc, th.ch, th.mh, th.pm
 box, cyl, hexagon, total = cc.box, th.cyl, th.hexagon, th.total
 T, HALF_W, HALF_D = mh.T, ch.HALF_W, ch.HALF_D
 
-OUT_STL = cc.HERE / "Compact Sensor Head INSIDE - print ready.stl"
-TEST_STL = cc.HERE / "Compact Sensor Head INSIDE fit test - print ready.stl"
+OUT_STL = "Compact Sensor Head INSIDE - print ready.stl"
+TEST_STL = "Compact Sensor Head INSIDE fit test - print ready.stl"
 
 # ----------------------------- PARAMETERS ------------------------------------
 APOTHEM = 58.5                  # 20.6 mm facets: 1.0 mm of plastic each side of the 18.6 mm board pockets
@@ -47,6 +52,7 @@ RIBBON_GAP = 3.5 + RGB_DOWN     # dome -> RGB board: the mux's plugs, then the c
 
 MID_FLOOR = 2.0                 # middle thermal window: plastic in front of its board (was 1.2)
 STEP = 0.4                      # height of each of the two steps under its lens hole (two layers)
+THERMAL_CHECK_SHANK = 8.0       # modeled clearance envelope in mm; not a nominal screw length
 
 # The mux in the hole: heights above the plate's back
 MUX_AIR = 0.45                  # round the board, for printing tolerance
@@ -213,10 +219,12 @@ def build():
     return head ^ box(-200, 200, -200, 200, 0, 200)
 
 
-def fit_test():
+def fit_test(head=None):
     """The lowest 8 mm of the head round the mux and the IMU, with the two upper corner ears: the real boards go in, and two
     corner screws hold it on the real case, so that the frame's grip and the room behind the IMU's plug can be tried too."""
-    return build() ^ box(-60, 60, -60, 12.5, 0, 8.0)
+    if head is None:
+        head = build()
+    return head ^ box(-60, 60, -60, 12.5, 0, 8.0)
 
 
 def parts():
@@ -237,7 +245,8 @@ def parts():
         pcb = box(-8.89, 8.89, -12.7, 12.7, f - 1.6, f) - total(cyl(1.25, 9, x, y, -8) for x, y in holes)
         can = cyl(4.65, 11.25, 0, 0, f, 40) - cyl(3.2, 9, 0, 0, f + 6, 40)
         back = total(box(-3, 3, min(s * 7.9, s * 12.6), max(s * 7.9, s * 12.6), f - 4.6, f - 1.6) for s in (-1, 1)) + box(-2.6, 2.6, 12.7, 17.0, f - 4.4, f - 1.8)
-        shanks = total(cyl(2.4, 1.6, x, y, floor + 0.03) + cyl(0.84, 8.0, x, y, floor - 8.0) for x, y in holes)
+        shanks = total(cyl(2.4, 1.6, x, y, floor + 0.03)
+                       + cyl(0.84, THERMAL_CHECK_SHANK, x, y, floor - THERMAL_CHECK_SHANK) for x, y in holes)
         out += [(f"thermal {k + 1} board", pcb.transform(m), teal), (f"thermal {k + 1} lens", can.transform(m), (0.20, 0.75, 0.80)),
                 (f"thermal {k + 1} plug", back.transform(m), dark), (f"thermal {k + 1} screws", shanks.transform(m), grey)]
     zb, zs = MUX_REST - th.MUX[2] - 0.03, MUX_REST - 0.03
@@ -266,12 +275,19 @@ PIERCED = {"thermal 2 screws": 2.0, "IMU screws": 2.0, "mux screws": 4.2}       
 NOT_WITH_HAT = ("IMU plug",)                                                    # needs the depth that the AI HAT+ 2 would take
 
 
-def check(head):
-    body, frame = cc.build_body(), cc.build_frame()
+def check(head, body=None, frame=None):
+    if body is None:
+        body = cc.build_body()
+    if frame is None:
+        frame = cc.build_frame()
     stacks = {}
-    for hat in (False, True):
-        pm.WITH_AI_HAT = hat
-        stacks[hat] = pm.union(pm.build_board())
+    original_hat = pm.WITH_AI_HAT
+    try:
+        for hat in (False, True):
+            pm.WITH_AI_HAT = hat
+            stacks[hat] = pm.union(pm.build_board())
+    finally:
+        pm.WITH_AI_HAT = original_hat
     assert head.status() == m3.Error.NoError and len(head.decompose()) == 1, "the head is not one piece"
     mounted = parts()
     solids = [("head", head)] + [(n, s) for n, s, _ in mounted]
@@ -286,7 +302,7 @@ def check(head):
             assert v < PIERCED.get(name, 0.05), f"{name} hits the head: {v:.2f} mm3"
     for name in NOT_WITH_HAT:
         v = (ch.in_body(dict(solids)[name]) ^ stacks[True]).volume()
-        print(f"{name}: {'would hit' if v > 0.05 else 'fits even with'} the AI HAT+ 2")
+        print(f"{name}: {'hits' if v >= 0.05 else 'clears'} the AI HAT+ 2 ({v:.2f} mm3 overlap)")
     ways = [box(x - 2.6, x + 2.6, -2.0, MUX_Y[1] + 5.5, MUX_REST + 3.2, PLUG_GAP[1] - 0.3) for x in MUX_PLUGS]     # over the plugs, into the dome
     ways += [box(x - 2.6, x + 2.6, MUX_Y[1] + 0.1, MUX_Y[1] + 5.5, MUX_BACK, PLUG_GAP[1] - 0.3) for x in MUX_PLUGS]
     ways.append(box(MUX_X[0] - 5.5, MUX_X[0] + 0.2, MUX_C[1] - 2.6, MUX_C[1] + 2.6, -0.5, MAIN_GAP[1] - 0.3))
@@ -316,7 +332,8 @@ def check(head):
                 assert (s ^ head).volume() < 0.05 and (ch.in_body(s) ^ frame).volume() < 0.05, f"{n} hits the head or frame at thread {zs}"
                 for what in ("mux", "mux plugs", "mux screws", "IMU", "IMU parts", "IMU screws"):
                     assert (s ^ p[what]).volume() < 0.05, f"{n} hits the {what} at thread {zs}"
-    print(f"no collisions: {len(solids)} parts against body, frame, Pi and head")
+    print(f"fit checks passed for {len(solids)} modeled solids with the body, frame and bare Pi")
+    print(f"thermal screw clearance: {THERMAL_CHECK_SHANK:g} mm modeled shanks; 14 mm nominal screws have not been verified")
     hx, hy = zip(*mh.ai_holes())
     assert np.allclose((max(hx) - min(hx), max(hy) - min(hy)), (21.0, 12.5)), "RGB hole spacing changed"
     assert np.allclose(sorted(th.current_head().ch.screw_xy()), sorted(ch.screw_xy())), "corner holes moved"
@@ -342,21 +359,52 @@ def check(head):
     return ok
 
 
-if __name__ == "__main__":
-    from render_compact import BODY_RGB, FRAME_RGB, OUT, WORN, hp, render, worn
-    head = build()
-    ok = check(head)
-    print("all checks passed" if ok else "A VIEW IS BLOCKED")
-    assert ok, "not saved: a view is blocked"
+def checked_fit_test(head, body, frame):
+    if not check(head, body, frame):
+        raise ValueError("a camera view is blocked")
     print_check.check(head)
-    test = fit_test()
-    assert len(test.decompose()) == 1, "the fit test is not one piece"
-    assert (ch.in_body(test) ^ (cc.build_body() + cc.build_frame())).volume() < 0.05, "the fit test does not sit on the case"
+    test = fit_test(head)
+    assert test.status() == m3.Error.NoError and len(test.decompose()) == 1, "the fit test is not one piece"
+    assert (ch.in_body(test) ^ (body + frame)).volume() < 0.05, "the fit test does not sit on the case"
     print_check.check(test)
-    th.save(head, OUT_STL, b"Compact Pi5 all-inside head print ready")
-    th.save(test, TEST_STL, b"Compact Pi5 all-inside head fit test print ready")
+    return test
+
+
+def output_directory(description):
+    parser = argparse.ArgumentParser(description=description)
+    parser.add_argument("--output-dir", required=True, type=Path, help="new output directory outside the repository")
+    output = parser.parse_args().output_dir.resolve()
+    if output.is_relative_to(cc.HERE.parents[2]):
+        parser.error("--output-dir must be outside the repository")
+    if output.exists():
+        parser.error("--output-dir must not already exist")
+    if not __debug__:
+        parser.error("run with Python assertions enabled")
+    return output
+
+
+@contextmanager
+def stage_exports(output):
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".compact-", dir=output.parent) as temporary:
+        stage = Path(temporary) / "exports"
+        stage.mkdir()
+        yield stage
+        stage.rename(output)
+    print(f"Published exports to {output}")
+
+
+def save_head(head, test, output):
+    th.save(head, output / OUT_STL, b"Compact Pi5 all-inside head print ready")
+    th.save(test, output / TEST_STL, b"Compact Pi5 all-inside head fit test print ready")
+
+
+def render_head(head, test, body, frame, OUT):
+    from render_compact import BODY_RGB, FRAME_RGB, WORN, hp, render, worn
+
+    OUT.mkdir()
     W = lambda s: ch.in_body(s).transform(WORN)
-    case = [(cc.build_body().transform(WORN), BODY_RGB), (cc.build_frame().transform(WORN), FRAME_RGB)]
+    case = [(body.transform(WORN), BODY_RGB), (frame.transform(WORN), FRAME_RGB)]
     front = [(W(head), (0.93, 0.52, 0.13))] + [(W(s), c) for n, s, c in parts() if not n.startswith("tool")]
     lens = {k: worn(hp(*v)) for k, v in mh.lens_points().items()}
     labels = [("RGB camera", lens["AI Camera"], (60, 90)), ("event camera", lens["GenX320"], (-260, -150)),
@@ -375,3 +423,12 @@ if __name__ == "__main__":
     y = ch.mlx_centre_y()
     cut = (head ^ box(DOME_X - HALF_OUT, 60, y, DOME_Y[1] - 1.0, 14.0, 60)).rotate([90, 0, 0])
     render([(cut, (0.93, 0.52, 0.13))], 270, 25, OUT / "i6_middle_window.png", "Cut through the lens holes, as printed: the middle window starts with bars from side to side, then steps to the round hole")
+
+
+if __name__ == "__main__":
+    output = output_directory("Rebuild the Compact Pi 5 INSIDE head and fit test")
+    body, frame, head = cc.build_body(), cc.build_frame(), build()
+    test = checked_fit_test(head, body, frame)
+    with stage_exports(output) as stage:
+        save_head(head, test, stage)
+        render_head(head, test, body, frame, stage / "renders")
