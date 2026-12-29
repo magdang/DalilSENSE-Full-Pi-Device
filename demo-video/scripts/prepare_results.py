@@ -16,9 +16,10 @@ Decoding uses tools/evtget/check_raw.py's decoder, on the excerpt's bytes only.
 import argparse
 import csv
 import json
-import shutil
+import re
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 from PIL import Image, ImageDraw
@@ -57,13 +58,19 @@ def decode_span(gdir, f, mono0, mono1):
     """Events (x, y, p, mono_ns) of the buffers from mono0 to mono1."""
     g = gdir.name
     sel = np.flatnonzero((f["mono_ns"] >= mono0 - 20_000_000) & (f["mono_ns"] <= mono1 + 20_000_000) & (f["length"] > 0))
+    if not len(sel):
+        raise SystemExit("No event buffers in the selected time range")
     lo, hi = int(f["offset"][sel[0]]), int(f["offset"][sel[-1]] + f["length"][sel[-1]])
     with open(gdir / f"evt-{g}" / "events.raw", "rb") as fh:
         fh.seek(lo)
         payload = fh.read(hi - lo)
+        if len(payload) != hi - lo:
+            raise SystemExit(f"Truncated event recording: {fh.name}")
     x, y, p, t = check_raw.decode_evt3(payload)
     ok = (t >= 0) & (x >= 0) & (x < W) & (y >= 0) & (y < H)
     x, y, p, t = x[ok], y[ok], p[ok], t[ok]
+    if not len(t):
+        raise SystemExit("No valid events in the selected buffers")
     # the slice's time starts inside a 2^24 us wrap: put it back next to frames.csv's unwrapped time
     ref = int(f["first_sensor_us"][sel[0]])
     t = t + int(round((ref - t[0]) / WRAP)) * WRAP
@@ -125,26 +132,12 @@ def main():
         print("wrote", a.preview, len(tiles), "moments; sensor->mono fit, median error %.2f ms" % fit_ms)
         return
 
-    if OUT.exists():
-        shutil.rmtree(OUT)
-    (OUT / "evt").mkdir(parents=True)
-    (OUT / "rgb").mkdir(parents=True)
     start = click + int(a.t0 * 1e9)
     n = int(a.seconds * FPS)
+    if n <= 0:
+        raise SystemExit("--seconds must produce at least one frame")
     x, y, p, t = decode_span(gdir, f, start - 40_000_000, start + n * 1_000_000_000 // FPS)
     m = ka * t + kb
-    frames, used = [], {}
-    for k in range(n):
-        mono = start + k * 1_000_000_000 // FPS
-        s = (m > mono - 33_000_000) & (m <= mono)
-        event_image(x[s], y[s], p[s]).save(OUT / "evt" / f"evt_{k:03d}.png", optimize=True)
-        i, name = rgb_at(mono)
-        if i not in used:
-            used[i] = f"rgb_{len(used):03d}.jpg"
-            Image.open(gdir / f"rgb-{gdir.name}" / name).save(OUT / "rgb" / used[i], quality=88)
-        frames.append({"evt": f"evt/evt_{k:03d}.png", "rgb": f"rgb/{used[i]}", "rgb_file": name,
-                       "t_s": round((mono - click) / 1e9, 3), "events": int(s.sum()),
-                       "rgb_age_ms": round((mono - rgb_mono[i]) / 1e6, 1)})
     # event rate over the whole run, per 0.5 s
     tr = (f["mono_ns"] - click) / 1e9
     b = np.floor(tr / 0.5).astype(int)
@@ -168,9 +161,41 @@ def main():
         "sensor_fit_median_ms": round(fit_ms, 3),
         "rate_per_s": [int(r) for r in rate],
         "rate_bin_s": 0.5,
-        "excerpt": {"from_s": a.t0, "seconds": a.seconds, "fps": FPS, "frames": frames},
     }
-    (OUT / "results.json").write_text(json.dumps(info, indent=1))
+    frames, used = [], {}
+    OUT.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=OUT.parent, prefix=".results-") as temp:
+        staged = Path(temp)
+        (staged / "evt").mkdir()
+        (staged / "rgb").mkdir()
+        for k in range(n):
+            mono = start + k * 1_000_000_000 // FPS
+            s = (m > mono - 33_000_000) & (m <= mono)
+            thumb = f"evt/evt_{k:03d}.png"
+            event_image(x[s], y[s], p[s]).save(staged / thumb, optimize=True)
+            i, name = rgb_at(mono)
+            if i not in used:
+                used[i] = f"rgb/rgb_{len(used):03d}.jpg"
+                with Image.open(gdir / f"rgb-{gdir.name}" / name) as image:
+                    image.save(staged / used[i], quality=88)
+            frames.append({"evt": thumb, "rgb": used[i], "rgb_file": name, "t_s": round((mono - click) / 1e9, 3),
+                           "events": int(s.sum()), "rgb_age_ms": round((mono - rgb_mono[i]) / 1e6, 1)})
+        info["excerpt"] = {"from_s": a.t0, "seconds": a.seconds, "fps": FPS, "frames": frames}
+        (staged / "results.json").write_text(json.dumps(info, indent=1))
+        stale = []
+        for child, ext in (("evt", "png"), ("rgb", "jpg")):
+            dest = OUT / child
+            dest.mkdir(parents=True, exist_ok=True)
+            images = list((staged / child).iterdir())
+            names = {image.name for image in images}
+            stale.extend(image for image in dest.glob(f"{child}_*.{ext}")
+                         if image.is_file() and re.fullmatch(rf"{child}_\d{{3,}}\.{ext}", image.name)
+                         and image.name not in names)
+            for image in images:
+                image.replace(dest / image.name)
+        (staged / "results.json").replace(OUT / "results.json")
+        for image in stale:
+            image.unlink()
     print("wrote", OUT, n, "event frames,", len(used), "RGB images; fit %.2f ms" % fit_ms)
 
 

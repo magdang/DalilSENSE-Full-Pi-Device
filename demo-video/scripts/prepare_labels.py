@@ -9,9 +9,11 @@ of the saved image). Nothing is detected here; the boxes are drawn later, in the
 import argparse
 import csv
 import json
+import re
 import shutil
 from collections import Counter, defaultdict
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from PIL import Image, ImageDraw
 
@@ -55,35 +57,56 @@ if a.sheet:
     print("wrote", a.sheet, len(idxs), "labelled images")
 
 if a.pick:
-    if OUT.exists():
-        shutil.rmtree(OUT)
-    OUT.mkdir(parents=True)
+    missing = [i for i in a.pick if not by_idx.get(i)]
+    if missing:
+        raise SystemExit(f"No detections for frame indices: {missing}")
     shots = []
     for i in a.pick:
         objs = by_idx[i]
         name = "label_%03d.jpg" % i
-        shutil.copy(rgb / objs[0]["file"], OUT / name)
         shots.append({
             "idx": i, "file": name, "source": objs[0]["file"],
             "t_s": round((int(objs[0]["mono_ns"]) - click) / 1e9, 2),
             "objects": [{"label": o["label"], "score": float(o["score"]),
                          "box": [float(o[k]) for k in "xywh"]} for o in objs],
         })
-    w, h = Image.open(OUT / shots[0]["file"]).size
     kinds = Counter(r["label"] for r in rows)
+    detection = rrun.get("detection") or rrun.get("object_detection") or {}
     info = {
         "group": g.name,
-        "model": rrun.get("object_detection", {}).get("model"),
-        "min_score": rrun.get("object_detection", {}).get("min_score"),
+        "model": detection.get("model"),
+        "min_score": detection.get("min_score"),
         "duration_s": round((int(run["stop_click_mono_ns"]) - click) / 1e9, 1),
         "rgb_images": len(frames),
         "objects": len(rows),
         "labelled_images": len(by_idx),
         "kinds": len(kinds),
         "per_label": dict(kinds.most_common()),
-        "size": [w, h],
         "shots": shots,
     }
-    (OUT / "labels.json").write_text(json.dumps(info, indent=1))
+    OUT.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=OUT.parent, prefix=".labels-") as temp:
+        staged = Path(temp)
+        size = None
+        for shot in shots:
+            with Image.open(rgb / shot["source"]) as image:
+                image.load()
+                if size is not None and size != image.size:
+                    raise SystemExit(f"Image size differs at frame {shot['idx']}: {image.size} versus {size}")
+                size = image.size
+                if image.format == "JPEG":
+                    shutil.copyfile(rgb / shot["source"], staged / shot["file"])
+                else:
+                    image.convert("RGB").save(staged / shot["file"], quality=95)
+        info["size"] = size
+        (staged / "labels.json").write_text(json.dumps(info, indent=1))
+        OUT.mkdir(exist_ok=True)
+        names = {shot["file"] for shot in shots}
+        for name in names:
+            (staged / name).replace(OUT / name)
+        (staged / "labels.json").replace(OUT / "labels.json")
+        for image in OUT.glob("label_*.jpg"):
+            if image.is_file() and re.fullmatch(r"label_\d{3,}\.jpg", image.name) and image.name not in names:
+                image.unlink()
     print("wrote", OUT, len(shots), "images;", info["objects"], "objects in", info["labelled_images"], "images,",
           info["kinds"], "kinds")
