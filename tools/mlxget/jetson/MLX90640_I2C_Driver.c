@@ -11,6 +11,7 @@
 #include <errno.h>
 #include <sys/ioctl.h>
 #include <sys/file.h>
+#include <time.h>
 #include <linux/i2c.h>
 #include <linux/i2c-dev.h>
 #include "MLX90640_I2C_Driver.h"
@@ -20,6 +21,37 @@
 
 static int i2c_fd = -1;
 static uint8_t current_mux_port = 0; /* caller sets the real port via MLX90640_I2CSetPort */
+static int64_t deadline_ns;
+static int try_frame;
+
+void MLX90640_I2CSetDeadline(int64_t ns) { deadline_ns = ns; }
+
+static int64_t monotonic_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+
+/* A transfer already in the kernel is still subject to the adapter's timeout. */
+static int transfer(struct i2c_rdwr_ioctl_data *d)
+{
+    if (deadline_ns && monotonic_ns() >= deadline_ns) {
+        errno = ETIMEDOUT;
+        return -1;
+    }
+    int rc = ioctl(i2c_fd, I2C_RDWR, d);
+    if (rc < 0) return -1;
+    if ((uint32_t)rc != d->nmsgs) {
+        errno = EIO;
+        return -1;
+    }
+    if (deadline_ns && monotonic_ns() >= deadline_ns) {
+        errno = ETIMEDOUT;
+        return -1;
+    }
+    return 0;
+}
 
 /* Select mux port so subsequent I2C traffic goes to that bus. */
 static int mux_select(uint8_t port)
@@ -40,7 +72,7 @@ static int mux_select(uint8_t port)
     msgset.msgs = &msg;
     msgset.nmsgs = 1;
 
-    if (ioctl(i2c_fd, I2C_RDWR, &msgset) < 0) {
+    if (transfer(&msgset) != 0) {
         fprintf(stderr, "error: mux select port %d failed - %s\n", port, strerror(errno));
         return -1;
     }
@@ -51,8 +83,33 @@ static int mux_select(uint8_t port)
  * so the [mux_select + transfer] sequence must be atomic against it. Both
  * programs flock() the same /dev/i2c-1 fd. flock is not recursive, so only
  * the public entry points lock; internal helpers run already-locked. */
-static void mux_lock(void)   { if (i2c_fd >= 0) flock(i2c_fd, LOCK_EX); }
-static void mux_unlock(void) { if (i2c_fd >= 0) flock(i2c_fd, LOCK_UN); }
+static int mux_lock(void)
+{
+    int64_t until = monotonic_ns() + 200000000;
+    if (deadline_ns && deadline_ns < until) until = deadline_ns;
+    while (i2c_fd >= 0 && monotonic_ns() < until) {
+        if (flock(i2c_fd, LOCK_EX | LOCK_NB) == 0) return 0;
+        if (errno != EWOULDBLOCK && errno != EINTR) return -1;
+        usleep(2000);
+    }
+    errno = i2c_fd < 0 ? EBADF : ETIMEDOUT;
+    return -1;
+}
+
+static int mux_unlock(int result)
+{
+    int error = errno, rc;
+    do { rc = flock(i2c_fd, LOCK_UN); } while (rc < 0 && errno == EINTR);
+    if (rc < 0) {
+        error = errno;
+        close(i2c_fd);
+        i2c_fd = -1;
+        errno = error;
+        return -1;
+    }
+    errno = error;
+    return result;
+}
 
 void MLX90640_I2CSetPort(uint8_t port)
 {
@@ -60,22 +117,29 @@ void MLX90640_I2CSetPort(uint8_t port)
         current_mux_port = port;
 }
 
-void MLX90640_I2CInit(void)
+int MLX90640_I2CInit(void)
 {
     if (i2c_fd >= 0) close(i2c_fd);
 
     i2c_fd = open(I2C_DEVICE, O_RDWR);
     if (i2c_fd < 0) {
         fprintf(stderr, "error: could not open %s - %s\n", I2C_DEVICE, strerror(errno));
-        return;
+        return -1;
     }
 
     current_mux_port = 0;
-    if (mux_select(current_mux_port) != 0) {
-        fprintf(stderr, "error: could not select mux port %d\n", current_mux_port);
-    } else {
-        printf("i2c initialized on %s (mux at 0x%02X)\n", I2C_DEVICE, MUX_ADDR);
-    }
+    /* The first transaction selects its port with the bus lock held. */
+    printf("i2c initialized on %s (mux at 0x%02X)\n", I2C_DEVICE, MUX_ADDR);
+    return 0;
+}
+
+int MLX90640_I2CProbeMux(void)
+{
+    if (mux_lock() != 0) return -1;
+    uint8_t none = 0;
+    struct i2c_msg msg = {.addr = MUX_ADDR, .len = 1, .buf = &none};
+    struct i2c_rdwr_ioctl_data d = {.msgs = &msg, .nmsgs = 1};
+    return mux_unlock(transfer(&d) == 0);
 }
 
 void MLX90640_I2CFreqSet(int freq)
@@ -114,7 +178,7 @@ static int i2c_read_unlocked(uint8_t slaveAddr, uint16_t startAddress, uint16_t 
     msgset.msgs = msgs;
     msgset.nmsgs = 2;
 
-    if (ioctl(i2c_fd, I2C_RDWR, &msgset) < 0) {
+    if (transfer(&msgset) != 0) {
         return -1; // NACK or communication failure
     }
 
@@ -128,17 +192,31 @@ static int i2c_read_unlocked(uint8_t slaveAddr, uint16_t startAddress, uint16_t 
 
 int MLX90640_I2CRead(uint8_t slaveAddr, uint16_t startAddress, uint16_t nMemAddressRead, uint16_t *data)
 {
-    mux_lock();
+    if (mux_lock() != 0) return -1;
     int rc = i2c_read_unlocked(slaveAddr, startAddress, nMemAddressRead, data);
-    mux_unlock();
-    return rc;
+    if (mux_unlock(rc) != 0) return -1;
+    /* The vendor frame reader propagates this result instead of looping for data. */
+    if (try_frame && startAddress == MLX90640_STATUS_REG && nMemAddressRead == 1 &&
+        !MLX90640_GET_DATA_READY(data[0]))
+        return MLX90640_FRAME_NOT_READY;
+    return 0;
+}
+
+int MLX90640_I2CTryFrame(uint8_t slaveAddr, uint16_t *frame, int64_t deadline)
+{
+    MLX90640_I2CSetDeadline(deadline);
+    try_frame = 1;
+    int result = MLX90640_GetFrameData(slaveAddr, frame);
+    try_frame = 0;
+    MLX90640_I2CSetDeadline(0);
+    return result;
 }
 
 int MLX90640_I2CWrite(uint8_t slaveAddr, uint16_t writeAddress, uint16_t data)
 {
-    mux_lock();
+    if (mux_lock() != 0) return -1;
     int rc = 0;
-    if (mux_select(current_mux_port) != 0) { mux_unlock(); return -1; }
+    if (mux_select(current_mux_port) != 0) return mux_unlock(-1);
 
     uint8_t tx_buf[4];
     uint16_t dataCheck;
@@ -160,29 +238,26 @@ int MLX90640_I2CWrite(uint8_t slaveAddr, uint16_t writeAddress, uint16_t data)
     msgset.nmsgs = 1;
 
     // Perform Write
-    if (ioctl(i2c_fd, I2C_RDWR, &msgset) < 0) {
-        mux_unlock();
-        return -1;
+    if (transfer(&msgset) != 0) {
+        return mux_unlock(-1);
     }
 
     // Per specs 2.1.4: Read back and verify (unlocked: we already hold the lock)
     if (i2c_read_unlocked(slaveAddr, writeAddress, 1, &dataCheck) != 0) {
-        mux_unlock();
-        return -1;
+        return mux_unlock(-1);
     }
 
     if (dataCheck != data) {
         rc = -2; // Data mismatch
     }
 
-    mux_unlock();
-    return rc;
+    return mux_unlock(rc);
 }
 
 int MLX90640_I2CGeneralReset(void)
 {
-    mux_lock();
-    if (mux_select(current_mux_port) != 0) { mux_unlock(); return -1; }
+    if (mux_lock() != 0) return -1;
+    if (mux_select(current_mux_port) != 0) return mux_unlock(-1);
 
     uint8_t reset_cmd = 0x06;
     struct i2c_msg msg;
@@ -196,12 +271,11 @@ int MLX90640_I2CGeneralReset(void)
     msgset.msgs = &msg;
     msgset.nmsgs = 1;
 
-    if (ioctl(i2c_fd, I2C_RDWR, &msgset) < 0) {
-        mux_unlock();
-        return -1;
+    if (transfer(&msgset) != 0) {
+        return mux_unlock(-1);
     }
 
-    mux_unlock();
+    if (mux_unlock(0) != 0) return -1;
     usleep(50000); // 50ms delay for sensor reboot
     return 0;
 }

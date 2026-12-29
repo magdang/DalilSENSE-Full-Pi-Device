@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Tests of mlxget_pi with simulated cameras: python3 test_mlxget.py (or `make test`). Works on the Mac and the Pi, no
-hardware needed; the runs go side by side and take about 12 s. The Jetson's unchanged mux driver and Melexis code run
+hardware needed; the runs go side by side and take about 12 s. The Pi mux driver and the Jetson's Melexis code run
 in them; only the wires, the mux and the cameras are simulated (sim/sim_i2c.c)."""
 import csv
 import json
@@ -26,11 +26,17 @@ TMP = tempfile.TemporaryDirectory()
 class Run:
     """One run of mlxget_sim: exit code, output, and what it left behind."""
 
-    def __init__(self, name, args, env=None, stop_after=None, sig=signal.SIGINT):
+    def __init__(self, name, args, env=None, stop_after=None, sig=signal.SIGINT, file_limit=None):
         self.dir = Path(TMP.name) / name
         self.dir.mkdir()
         self.out, self.status_file, self.view = self.dir / "thermal", self.dir / "status.json", self.dir / "view.bin"
         cmd = [str(SIM)] + [a.replace("OUT", str(self.out)) for a in args] + ["--status", str(self.status_file), "--view", str(self.view)]
+        if file_limit:
+            cmd = [sys.executable, "-c",
+                   "import os,resource,signal,sys;"
+                   "resource.setrlimit(resource.RLIMIT_FSIZE,(int(sys.argv[1]),)*2);"
+                   "signal.signal(signal.SIGXFSZ,signal.SIG_IGN);os.execv(sys.argv[2],sys.argv[2:])",
+                   str(file_limit), *cmd]
         t = time.monotonic()
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=dict(os.environ, **(env or {})))
         self.mid = {}
@@ -66,6 +72,13 @@ RUNS = {
     "one_missing": dict(args=["-o", "OUT", "-s", "5"], env={"SIM_PORTS": "2,4"}),
     "comes_back": dict(args=["-o", "OUT", "-s", "12"], env={"SIM_LOST": "5:3-6"}),
     "stuck": dict(args=["-o", "OUT", "-s", "10"], env={"SIM_STUCK": "4:3-99"}),
+    "all_lost": dict(args=["-o", "OUT", "-s", "10"], env={"SIM_LOST": "-1:3-5"}),
+    "live_recovers": dict(args=["-l"], env={"SIM_LOST": "-1:3-5"}, stop_after=11.5),
+    "preview_pause": dict(args=["-o", "OUT", "-s", "6", "--ports", "2"], env={"SIM_STUCK": "2:3-3.5"}),
+    "invalid_live": dict(args=["-l", "--ports", "2"], env={"SIM_NAN": "2:3-6"}, stop_after=4.4),
+    "bus_busy": dict(args=["-o", "OUT"], env={"SIM_LOCK_BUSY": "1"}),
+    "image_write_error": dict(args=["-o", "OUT", "-s", "10"], file_limit=4096),
+    "csv_write_error": dict(args=["-o", "OUT", "-s", "10", "--format", "tif"], file_limit=2600),
     "nonsense": dict(args=["-o", "OUT", "-s", "8"], env={"SIM_NAN": "5:3-5"}),
     "wrong_ports": dict(args=["-o", "OUT", "-s", "3", "--ports", "2,6,7"], env={"SIM_PORTS": "2,5,4"}),
     "none": dict(args=["-o", "OUT"], env={"SIM_PORTS": "1"}),
@@ -107,11 +120,12 @@ class Recording(unittest.TestCase):
             gaps = sorted(b[2] - a[2] for a, b in zip(f, f[1:]))
             self.assertAlmostEqual(gaps[len(gaps) // 2], 250, delta=15)
 
-    def test_one_time_stamp_per_round(self):
-        by = {}
-        for port, _i, ms, _f in R["normal"].files():
-            by.setdefault(ms, set()).add(port)
-        self.assertGreater(sum(v == {2, 4, 5} for v in by.values()), 0.9 * len(by))
+    def test_timestamps_are_per_camera(self):
+        run = R["normal"]
+        self.assertEqual(run.run_json()["timestamp_basis"], "per_camera_after_read")
+        rows = list(csv.DictReader((run.out / "frames.csv").read_text().splitlines()))
+        stamps = [int(row["mono_ns"]) for row in rows]
+        self.assertEqual(stamps, sorted(set(stamps)))
 
     def test_json_is_the_jetsons(self):
         for port, idx, ms, f in R["normal"].files():
@@ -176,10 +190,51 @@ class Faults(unittest.TestCase):
 
     def test_stuck_camera_does_not_hold_the_others(self):
         r = R["stuck"]
-        ms = [x[2] for x in r.files(2)]
-        self.assertGreater(len(ms), 24)                                 # 10 s, less 1.5 s and the 0.6 s waits
-        self.assertLess(max(b - a for a, b in zip(ms, ms[1:])), 1200)
+        self.assertEqual(r.code, 0, r.text)
+        for port in (2, 5):
+            ms = [x[2] for x in r.files(port)]
+            self.assertGreater(len(ms), 29)
+            self.assertLess(max(b - a for a, b in zip(ms, ms[1:])), 450)
+        self.assertIn("port 4 answers but sends no image", r.text)
         self.assertLess(r.seconds, 12)
+
+    def test_recording_stops_when_every_camera_is_lost(self):
+        r = R["all_lost"]
+        self.assertEqual(r.code, 4, r.text)
+        self.assertLess(r.seconds, 5)
+        run = r.run_json()
+        self.assertEqual(run["stop_reason"], "all thermal cameras lost")
+        self.assertEqual(r.status()["error"], run["stop_reason"])
+        self.assertEqual(run["frames_saved"], len(r.files()))
+        self.assertGreater(run["frames_saved"], 0)
+        view = r.view.read_bytes()
+        for k, port in enumerate((2, 5, 4)):
+            at = 32 + k * (12 + 2304)
+            self.assertEqual(view[at:at + 12 + 2304], bytes([port]) + bytes(11 + 2304))
+
+    def test_bus_lock_failure_is_bounded(self):
+        r = R["bus_busy"]
+        self.assertEqual(r.code, 1, r.text)
+        self.assertLess(r.seconds, 2)
+        self.assertIn("lock", r.status()["error"])
+        self.assertFalse(r.out.exists())
+
+    def test_image_write_failure_leaves_no_image(self):
+        r = R["image_write_error"]
+        self.assertEqual(r.code, 1, r.text)
+        self.assertEqual({p.name for p in r.out.iterdir()}, {"frames.csv", "run.json"})
+        self.assertEqual(len((r.out / "frames.csv").read_text().splitlines()), 1)
+        self.assertEqual(r.run_json()["frames_saved"], 0)
+
+    def test_csv_write_failure_rolls_back_row_and_image(self):
+        r = R["csv_write_error"]
+        self.assertEqual(r.code, 1, r.text)
+        csv_path = r.out / "frames.csv"
+        self.assertLess(csv_path.stat().st_size, 2600)
+        rows = list(csv.DictReader(csv_path.read_text().splitlines()))
+        self.assertGreater(len(rows), 10)
+        self.assertEqual({p.name for p in r.out.iterdir()}, {"frames.csv", "run.json", *(row["file"] for row in rows)})
+        self.assertEqual(r.run_json()["frames_saved"], len(rows))
 
     def test_impossible_values_are_not_saved(self):
         r = R["nonsense"]
@@ -204,8 +259,9 @@ class Faults(unittest.TestCase):
 
     def test_disk_full(self):
         r = R["disk_full"]
-        self.assertEqual(r.code, 0, r.text)
-        self.assertIn("disk", r.run_json()["stop_reason"])
+        self.assertEqual(r.code, 5, r.text)
+        self.assertIn("disk", r.status()["error"])
+        self.assertFalse(r.out.exists())
 
     def test_bad_arguments(self):
         for args in (["-l", "--ports", "2,2"], ["-l", "--ports", "8"], ["-l", "--ports", ""], ["-l", "--ports", "2;5"], [],
@@ -232,6 +288,31 @@ class LiveAndStop(unittest.TestCase):
         self.assertGreater(number, 4)
         self.assertEqual([struct.unpack_from("<BB", b, 32 + k * (12 + 2304)) for k in range(3)], [(2, 1), (5, 1), (4, 1)])
 
+    def test_preview_number_counts_new_images(self):
+        r = R["preview_pause"]
+        self.assertEqual(r.code, 0, r.text)
+        stamp, number = struct.unpack_from("<QI", r.view.read_bytes(), 12)
+        stamps = [int(row["mono_ns"]) for row in csv.DictReader((r.out / "frames.csv").read_text().splitlines())]
+        self.assertIn(stamp, stamps)
+        self.assertEqual(number, sum(t <= stamp for t in stamps))
+
+    def test_invalid_live_image_clears_temperatures(self):
+        r = R["invalid_live"]
+        c, = r.mid["cameras"]
+        self.assertEqual(c["state"], "no image")
+        self.assertNotIn("min_c", c)
+        self.assertNotIn("max_c", c)
+        self.assertEqual(r.mid["fps"], 0)
+        self.assertEqual(r.view.read_bytes()[32:], bytes([2, 2]) + bytes(10 + 2304))
+
+    def test_live_recovers_after_every_camera_is_lost(self):
+        r = R["live_recovers"]
+        self.assertEqual(r.code, 0, r.text)
+        self.assertEqual(r.mid["mode"], "live")
+        self.assertEqual([c["state"] for c in r.mid["cameras"]], ["ok"] * 3)
+        for port in (2, 5, 4):
+            self.assertIn(f"port {port} is back", r.text)
+
     def test_sigterm_finishes_the_files(self):
         r = R["sigterm"]
         self.assertEqual(r.code, 0, r.text)
@@ -250,6 +331,8 @@ class SameAsJetson(unittest.TestCase):
     @unittest.skipUnless((SUBMODULE / "tool.cpp").exists(), "repos/wearable/services/mlxget is not here")
     def test_files_are_unchanged(self):
         for f in (HERE / "jetson").iterdir():
+            if f.name.startswith("MLX90640_I2C_Driver."):  # Pi-specific lock and read deadlines
+                continue
             self.assertEqual(f.read_bytes(), (SUBMODULE / f.name).read_bytes(), f.name)
 
 

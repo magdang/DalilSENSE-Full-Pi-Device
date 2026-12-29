@@ -1,8 +1,8 @@
 # mlxget (Pi)
 
-Records the three MLX90640 thermal cameras behind a TCA9548A mux on the Raspberry Pi 5: the Jetson's wiring, driver and
-files. The driver and Melexis code in `jetson/` are unchanged copies from `cmu-impactlab/mlxget` (commit `9fb61af`);
-`mlxget_pi.c` around them is new. Design: `docs/superpowers/specs/2026-12-28-thermal-recording-design.md`.
+Records MLX90640 thermal cameras behind a TCA9548A mux on the Raspberry Pi 5 using the Jetson's file formats.
+The Melexis API in `jetson/` comes from `cmu-impactlab/mlxget` (commit `9fb61af`). The Pi bus driver adds
+advisory locking and a nonblocking check for new sensor data.
 
 **Not yet run on the Pi with real cameras** (written 2026-12-28, tested with simulated ones). The check is below.
 
@@ -49,15 +49,32 @@ not the default 2, 5, 4: set yours on the page, for example `0,1,2`.
 
 | File | Contents |
 |---|---|
-| `data_capture_<port>_<index>_<ms>.json` | 768 temperatures in °C, 24 rows of 32, byte for byte the Jetson's layout |
+| `data_capture_<port>_<index>_<ms>.json` | Jetson layout with `mux_port`, `frame_index`, `timestamp`, `unix_time`, `unix_time_ms`, `avg`, and a flat, row-major `data` array of 768 temperatures in °C |
 | `color_capture_<port>_<index>_<ms>.tif` | instead of the JSON with `--format tif`: 32 × 24 display colors, no temperatures |
 | `frames.csv` | per image: `idx, port, mono_ns, wall_ms, min_c, max_c, avg_c, sensor_c, file` |
-| `run.json` | cameras, images saved, read errors, why it stopped, clocks |
+| `run.json` | camera counts and read errors, recording clocks, `stop_reason`, and `timestamp_basis` |
 
-`<ms>` is when the round's last camera was read, one stamp for all cameras, as on the Jetson. The scene is about 0.4 s
-older (measured on the Jetson, 2026-11-19); `sync.csv` corrects that, the files keep the stamp.
+`mono_ns` (monotonic nanoseconds) and `wall_ms` (Unix milliseconds) are sampled after each camera's own read.
+The filename's `<ms>` and the JSON's `unix_time_ms` match that row's `wall_ms`. The TIFF DateTime tag uses the
+same sample in local time. `run.json` identifies the timestamp basis as `per_camera_after_read`.
+The Pi's exposure-to-read delay has yet to be calibrated.
 
-Exit code: 0 clean, 2 wrong options, 3 images dropped (disk too slow), 4 no camera (the reason is in `--status` and the log).
+Each image is renamed into place after its temporary file has been written and closed successfully. If the
+CSV append fails, the recorder rolls back the partial row and removes that image. These steps handle reported
+write errors. An abrupt process or power loss between the two operations can still leave an unindexed image.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Clean stop, including Ctrl-C or SIGTERM |
+| 1 | Operational failure, such as a busy bus at startup or a write error |
+| 2 | Invalid arguments |
+| 3 | Images dropped because the writer queue filled |
+| 4 | No usable camera at startup, or all selected cameras lost during recording |
+| 5 | Free space below `--min-free-gb`, out of space, or disk quota exceeded |
+
+When all selected cameras are lost during recording, queued images are finalized, `run.json` records
+`all thermal cameras lost`, and `--status` reports the same error with mode `off`. A live preview that loses
+all cameras keeps trying to reconnect.
 
 ## Different from the Jetson, on purpose
 
@@ -66,11 +83,23 @@ Exit code: 0 clean, 2 wrong options, 3 images dropped (disk too slow), 4 no came
   recording's first thermal image comes about 1.5 s after Start.
 - **Impossible values are not saved.** An image with a value outside −50 to 500 °C, or not a number, is skipped and counted.
 - **A stuck or lost camera does not stop the others.** It is left out and tried again after 5 s, then less often (at most every 60 s).
+  A port that answers but has no new frame yields its turn immediately. Mux selection and its associated I²C
+  transfer are protected by a checked advisory lock. Userspace deadlines bound lock waits and sequences of transfers.
+  A transfer already inside the kernel depends on the adapter's timeout.
 - **Pixels the sensor itself lists as broken** are filled from their neighbours (Melexis' own function).
 
 ## Live view file (`--view FILE`)
 
-Replaced after every round. Little-endian: `THV1`, cameras (2 bytes), 32 (2), 24 (2), 0 (2), `mono_ns` (8), picture number (4),
-8 zero bytes; then per camera: port (1), state (1: 0 no camera, 1 image, 2 no image this time), 0 (2), lowest and highest
-temperature (4 + 4, float), 32 × 24 × 3 bytes RGB. The colors are the Jetson's: OpenCV's JET, each image from its coldest to its
-warmest pixel.
+Replaced when new images or camera states are available, with updates spaced at least 225 ms apart during capture.
+The little-endian header contains `THV1`, camera count (2 bytes), width 32 (2), height 24 (2), reserved (2),
+`mono_ns` (8), picture number (4), and 8 reserved bytes. Each camera contains its port (1), state
+(1 byte: 0 absent, 1 image available, 2 waiting for an image), reserved (2), min and max (two float32 values),
+and 32 × 24 × 3 RGB bytes. A state-only update keeps the previous picture number and timestamp. A fresh
+image uses the newest included camera's read timestamp and advances the picture number. The timestamp starts
+at the capture start time. Temperature and RGB fields are zero when the camera has no usable image.
+Images use the Jetson's OpenCV JET colors scaled from each image's coldest to warmest pixel.
+
+`--status` writes JSON with `mode`, `t_wall_ms`, and an optional `error`. While running it includes `fps`,
+`format`, `saved`, `dropped`, `mb_written`, `not_plausible`, `ports_with_a_camera`, and `cameras`.
+Each camera reports its `port`, `state`, and `read_errors`. Only cameras in state `ok` report `min_c` and
+`max_c`. The rate counts preview updates containing new camera images, even if `--view` is omitted.

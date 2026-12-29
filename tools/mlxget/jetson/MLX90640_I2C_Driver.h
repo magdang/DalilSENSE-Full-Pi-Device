@@ -20,7 +20,11 @@
 #include <stdint.h>
 #include "MLX90640_API.h"
 
-	extern void MLX90640_I2CInit(void);
+	extern int MLX90640_I2CInit(void);
+	extern int MLX90640_I2CProbeMux(void);
+	extern void MLX90640_I2CSetDeadline(int64_t ns);
+	enum { MLX90640_FRAME_NOT_READY = 2 };
+	extern int MLX90640_I2CTryFrame(uint8_t slaveAddr, uint16_t *frame, int64_t deadline);
 	extern void MLX90640_I2CSetPort(uint8_t port);
 	extern int MLX90640_I2CGeneralReset(void);
 	extern int MLX90640_I2CRead(uint8_t slaveAddr,uint16_t startAddress, uint16_t nMemAddressRead, uint16_t *data);

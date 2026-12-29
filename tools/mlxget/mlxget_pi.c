@@ -1,16 +1,13 @@
 /* mlxget_pi: record and preview the MLX90640 thermal cameras behind a TCA9548A mux on the Raspberry Pi 5.
  *
  * The Pi's counterpart of the Jetson's `mlxget`: same wiring (one mux at 0x70 on /dev/i2c-1, a camera at 0x33 on each
- * port), same driver and Melexis code (jetson/, unchanged), same readings (4 images/s, emissivity 0.95, room = sensor
+ * port), same Melexis code and a Pi-adapted bus driver (jetson/), same readings (4 images/s, emissivity 0.95, room = sensor
  * temperature - 8) and the same files. New here: times on the kernel clock of evtget and rgbget_pi (frames.csv), a
  * picture and a status file for the Pi's dashboard, and care for cameras that are missing, lost or stuck.
  * README.md has the wiring, the options and the reasons.
  */
 #include <errno.h>
-#include <fcntl.h>
 #include <getopt.h>
-#include <linux/i2c-dev.h>
-#include <linux/i2c.h>
 #include <math.h>
 #include <pthread.h>
 #include <signal.h>
@@ -18,8 +15,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/file.h>
-#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <time.h>
@@ -38,19 +33,21 @@
 #define RATE_4HZ 0x03
 #define EMISSIVITY 0.95f
 #define SETTLE 3                    /* readings of each half of the sensor before its image is used, see update() */
+#define TRANSFER_BUDGET_NS 100000000LL
 #define READY_TIMEOUT_NS 600000000LL /* a half image is due every 250 ms */
 #define PLAUSIBLE_MIN (-50.0f)      /* the limits of the Jetson's --probe */
 #define PLAUSIBLE_MAX 500.0f
 #define QUEUE_MAX 64
 
-enum { EXIT_DROPPED = 3, EXIT_NO_CAMERA = 4 };
+enum { EXIT_DROPPED = 3, EXIT_NO_CAMERA = 4, EXIT_LOW_STORAGE = 5 };
 
 typedef struct {
     int port;
     paramsMLX90640 params;
     uint16_t raw[834];
     float to[PIXELS], min, max, avg, ta;
-    int connected, ok;              /* ok: this round brought an image that can be used */
+    int64_t mono_ns, wall_ms, preview_ns, last_ready;
+    int view_state, connected, ok;              /* ok: this round brought an image that can be used */
     int halves[2], failures;
     int64_t retry_at, retry_wait;
     int index;
@@ -94,7 +91,10 @@ static void json_str(FILE *f, const char *s) {
 /* mkdir -p: create the folder and any missing parents. */
 static int mkdir_p(const char *dir) {
     char tmp[1024];
-    snprintf(tmp, sizeof tmp, "%s", dir);
+    if (snprintf(tmp, sizeof tmp, "%s", dir) >= (int)sizeof tmp || !*dir) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
     for (char *p = tmp + 1; *p; p++) {
         if (*p != '/') continue;
         *p = 0;
@@ -106,11 +106,39 @@ static int mkdir_p(const char *dir) {
 
 /* Open FILE.tmp for a file that readers must only ever see whole; finish() renames it into place. */
 static FILE *begin(const char *path, char *tmp, size_t n) {
-    snprintf(tmp, n, "%s.tmp", path);
+    if (snprintf(tmp, n, "%s.tmp.%ld", path, (long)getpid()) >= (int)n) {
+        errno = ENAMETOOLONG;
+        return NULL;
+    }
     return fopen(tmp, "wb");
 }
-static void finish(FILE *f, const char *tmp, const char *path) {
-    if (fclose(f) == 0) rename(tmp, path);
+static int finish(FILE *f, const char *tmp, const char *path, int error) {
+    if (!error && ferror(f)) error = errno ? errno : EIO;
+    if (fclose(f) != 0 && !error) error = errno;
+    if (!error && rename(tmp, path) != 0) error = errno;
+    if (!error) return 0;
+    unlink(tmp);
+    errno = error;
+    return -1;
+}
+
+static int storage_exit(int error) {
+    return error == ENOSPC || error == EDQUOT ? EXIT_LOW_STORAGE : 1;
+}
+
+static int check_storage(const char *out, double min_gb) {
+    if (min_gb == 0) return 0;
+    struct statvfs fs;
+    char path[1024];
+    snprintf(path, sizeof path, "%s", out);
+    while (statvfs(path, &fs) != 0) {
+        if (errno != ENOENT || !strcmp(path, ".") || !strcmp(path, "/")) return 1;
+        char *slash = strrchr(path, '/');
+        if (!slash) strcpy(path, ".");
+        else if (slash == path) path[1] = '\0';
+        else *slash = '\0';
+    }
+    return (double)fs.f_bavail * fs.f_frsize < min_gb * 1e9 ? EXIT_LOW_STORAGE : 0;
 }
 
 /* ------------------------------------------------------------------ colours */
@@ -175,8 +203,7 @@ static long write_tif(FILE *f, const job_t *j) {
     snprintf(text, sizeof text, "%s.%03d", when, (int)(j->wall_ms % 1000));
     memcpy(b + DATE, text, DATE_LEN - 1);
     paint(j->to, j->min, j->max, b + DATA);
-    fwrite(b, 1, sizeof b, f);
-    return (long)sizeof b;
+    return fwrite(b, 1, sizeof b, f) == sizeof b ? (long)sizeof b : -1;
 }
 
 static void *writer(void *unused) {
@@ -191,23 +218,32 @@ static void *writer(void *unused) {
         W.count--;
         pthread_mutex_unlock(&W.mu);
 
-        char name[96], path[1200];
+        char name[96], path[1200], tmp[1280];
         snprintf(name, sizeof name, "%s_capture_%d_%d_%lld.%s", W.tif ? "color" : "data", j.port, j.index, (long long)j.wall_ms,
                  W.tif ? "tif" : "json");
         snprintf(path, sizeof path, "%s/%s", W.dir, name);
-        FILE *f = fopen(path, "wb");
-        long bytes = f ? (W.tif ? write_tif(f, &j) : write_json(f, &j)) : 0;
-        int bad = !f || ferror(f);
-        if (f && fclose(f)) bad = 1;
-        if (!bad) {
-            fprintf(W.csv, "%d,%d,%lld,%lld,%.2f,%.2f,%.2f,%.2f,%s\n", j.index, j.port, (long long)j.mono_ns, (long long)j.wall_ms,
-                    j.min, j.max, j.avg, j.ta, name);
-            bad = fflush(W.csv) != 0;
+        FILE *f = begin(path, tmp, sizeof tmp);
+        long bytes = f ? (W.tif ? write_tif(f, &j) : write_json(f, &j)) : -1;
+        int error = bytes < 0 ? (errno ? errno : EIO) : 0;
+        if (f && finish(f, tmp, path, error) != 0) error = errno;
+        if (!error) {
+            off_t offset = ftello(W.csv);
+            if (offset < 0 ||
+                fprintf(W.csv, "%d,%d,%lld,%lld,%.2f,%.2f,%.2f,%.2f,%s\n",
+                        j.index, j.port, (long long)j.mono_ns, (long long)j.wall_ms,
+                        j.min, j.max, j.avg, j.ta, name) < 0) {
+                error = errno ? errno : EIO;
+                if (offset >= 0 && ftruncate(fileno(W.csv), offset) != 0)
+                    perror("error: cannot roll back frames.csv");
+                if (unlink(path) != 0) perror("error: cannot remove unindexed thermal image");
+            }
         }
         pthread_mutex_lock(&W.mu);
-        if (bad) {
-            if (!W.error) fprintf(stderr, "error: cannot write %s: %s\n", path, strerror(errno));
-            W.error = 1;
+        if (error) {
+            fprintf(stderr, "error: cannot write %s: %s\n", path, strerror(error));
+            W.error = error;
+            pthread_mutex_unlock(&W.mu);
+            return NULL;
         } else {
             W.saved++;
             W.saved_by_port[j.port]++;
@@ -219,6 +255,7 @@ static void *writer(void *unused) {
 
 static void save(cam_t *c, int64_t mono_ns, int64_t wall_ms) {
     pthread_mutex_lock(&W.mu);
+    if (W.error) { pthread_mutex_unlock(&W.mu); return; }
     if (W.count == QUEUE_MAX) W.dropped++;
     else {
         job_t *j = &W.q[(W.head + W.count++) % QUEUE_MAX];
@@ -232,29 +269,17 @@ static void save(cam_t *c, int64_t mono_ns, int64_t wall_ms) {
 }
 
 /* ------------------------------------------------------------------ cameras */
-/* Does the mux answer? Selects no port. The Jetson's driver only prints a line when it does not. */
-static int mux_answers(void) {
-    int fd = open(I2C_DEVICE, O_RDWR);
-    if (fd < 0) return 0;
-    uint8_t none = 0;
-    struct i2c_msg m = {.addr = MUX_ADDR, .flags = 0, .len = 1, .buf = &none};
-    struct i2c_rdwr_ioctl_data d = {.msgs = &m, .nmsgs = 1};
-    flock(fd, LOCK_EX);
-    int ok = ioctl(fd, I2C_RDWR, &d) >= 0;
-    flock(fd, LOCK_UN);
-    close(fd);
-    return ok;
-}
-
 /* Which of the eight ports have a camera: found[port] = 1. Returns how many. */
 static int scan(int found[8]) {
     int n = 0;
     uint16_t v;
-    for (int p = 0; p < 8; p++) {
+    for (int p = 0; p < 8 && !g_stop; p++) {
+        MLX90640_I2CSetDeadline(now_ns(CLOCK_MONOTONIC) + TRANSFER_BUDGET_NS);
         MLX90640_I2CSetPort((uint8_t)p);
         found[p] = MLX90640_I2CRead(MLX_ADDR, MLX90640_STATUS_REG, 1, &v) == 0;
         n += found[p];
     }
+    MLX90640_I2CSetDeadline(0);
     return n;
 }
 
@@ -264,13 +289,22 @@ static int connect_cam(cam_t *c) {
     c->connected = c->ok = 0;
     c->failures = 0;
     MLX90640_I2CSetPort((uint8_t)c->port);
-    if (MLX90640_DumpEE(MLX_ADDR, ee) != 0) return -1;
+    MLX90640_I2CSetDeadline(now_ns(CLOCK_MONOTONIC) + TRANSFER_BUDGET_NS);
+    int read = MLX90640_DumpEE(MLX_ADDR, ee);
+    MLX90640_I2CSetDeadline(0);
+    if (read != 0) return -1;
     int e = MLX90640_ExtractParameters(ee, &c->params);
     if (e != 0) {
         fprintf(stderr, "warn: port %d: calibration data not valid (%d)\n", c->port, e);
         return -1;
     }
-    if (MLX90640_SetRefreshRate(MLX_ADDR, RATE_4HZ) != 0) return -1;
+    MLX90640_I2CSetDeadline(now_ns(CLOCK_MONOTONIC) + TRANSFER_BUDGET_NS);
+    int rate = MLX90640_SetRefreshRate(MLX_ADDR, RATE_4HZ);
+    MLX90640_I2CSetDeadline(0);
+    if (rate != 0) return -1;
+    c->last_ready = now_ns(CLOCK_MONOTONIC);
+    c->preview_ns = 0;
+    memset(c->to, 0, sizeof c->to);
     c->halves[0] = c->halves[1] = 0;
     return c->connected = 1, 0;
 }
@@ -279,30 +313,33 @@ static int connect_cam(cam_t *c) {
 static void lose(cam_t *c, const char *why) {
     fprintf(stderr, "warn: thermal camera on port %d %s\n", c->port, why);
     c->connected = c->ok = 0;
+    c->preview_ns = 0;
     c->retry_wait = c->retry_wait ? (c->retry_wait * 2 > 60 ? 60 : c->retry_wait * 2) : 5;
     c->retry_at = now_ns(CLOCK_MONOTONIC) + c->retry_wait * 1000000000LL;
-}
-
-/* Wait until the camera has a new half image: 0; -1 it does not answer; -2 it takes too long. The Melexis code waits
- * for ever and asks without a pause; so it is only called once there is something to fetch. */
-static int wait_ready(void) {
-    int64_t end = now_ns(CLOCK_MONOTONIC) + READY_TIMEOUT_NS;
-    for (;;) {
-        uint16_t status;
-        if (MLX90640_I2CRead(MLX_ADDR, MLX90640_STATUS_REG, 1, &status) != 0) return -1;
-        if (MLX90640_GET_DATA_READY(status)) return 0;
-        if (now_ns(CLOCK_MONOTONIC) > end) return -2;
-        usleep(2000);
-    }
 }
 
 static void read_cam(cam_t *c) {
     c->ok = 0;
     if (!c->connected) return;
     MLX90640_I2CSetPort((uint8_t)c->port);
-    int r = wait_ready();
-    if (r == -2) { c->read_errors++; lose(c, "answers but sends no image"); return; }
-    if (r == 0 && MLX90640_GetFrameData(MLX_ADDR, c->raw) >= 0) { c->ok = 1; c->failures = 0; return; }
+    int read = MLX90640_I2CTryFrame(MLX_ADDR, c->raw, now_ns(CLOCK_MONOTONIC) + TRANSFER_BUDGET_NS);
+    int64_t now = now_ns(CLOCK_MONOTONIC);
+    if (read == MLX90640_FRAME_NOT_READY) {
+        if (now - c->last_ready >= READY_TIMEOUT_NS) {
+            c->read_errors++;
+            lose(c, "answers but sends no image");
+        }
+        return;
+    }
+    if (read >= 0) {
+        c->last_ready = c->mono_ns = now;
+        c->wall_ms = now_ns(CLOCK_REALTIME) / 1000000;
+        c->ok = 1;
+        c->failures = 0;
+        return;
+    }
+    c->preview_ns = 0;
+    if (g_stop) return;
     c->read_errors++;
     if (++c->failures >= 4) lose(c, "does not answer any more");
 }
@@ -313,26 +350,41 @@ static void read_cam(cam_t *c) {
 static void update(cam_t *c) {
     if (!c->ok) return;
     c->ta = MLX90640_GetTa(c->raw, &c->params);
-    MLX90640_CalculateTo(c->raw, &c->params, EMISSIVITY, c->ta - 8.0f, c->to);
-    MLX90640_BadPixelsCorrection(c->params.brokenPixels, c->to, 1, &c->params);
-    MLX90640_BadPixelsCorrection(c->params.outlierPixels, c->to, 1, &c->params);
-    c->halves[c->raw[833] & 1]++;
-    if (c->halves[0] < SETTLE || c->halves[1] < SETTLE) { c->ok = 0; return; }
+    float values[PIXELS];
+    memcpy(values, c->to, sizeof values);
+    MLX90640_CalculateTo(c->raw, &c->params, EMISSIVITY, c->ta - 8.0f, values);
+    int mode = !!(c->raw[832] & MLX90640_CTRL_MEAS_MODE_MASK);
+    MLX90640_BadPixelsCorrection(c->params.brokenPixels, values, mode, &c->params);
+    MLX90640_BadPixelsCorrection(c->params.outlierPixels, values, mode, &c->params);
+    int *half = &c->halves[c->raw[833] & 1];
+    if (*half < SETTLE) (*half)++;
+    if (c->halves[0] < SETTLE || c->halves[1] < SETTLE) {
+        memcpy(c->to, values, sizeof values);
+        c->ok = 0;
+        return;
+    }
     float min = INFINITY, max = -INFINITY, sum = 0;
     int bad = 0;
     for (int i = 0; i < PIXELS; i++) {
-        float v = c->to[i];
+        float v = values[i];
         if (!(v > PLAUSIBLE_MIN && v < PLAUSIBLE_MAX)) bad = 1;      /* also true for not-a-number */
         if (v < min) min = v;
         if (v > max) max = v;
         sum += v;
     }
-    if (bad) { c->implausible++; c->ok = 0; return; }
+    if (bad) { c->implausible++; c->ok = 0; c->preview_ns = 0; return; }
+    memcpy(c->to, values, sizeof values);
+    c->preview_ns = c->mono_ns;
     c->min = min; c->max = max; c->avg = sum / PIXELS;
     c->retry_wait = 0;
 }
 
 /* ------------------------------------------------------------------ for the dashboard */
+static int preview_state(const cam_t *c, int64_t now) {
+    if (!c->connected) return 0;
+    return c->preview_ns && now - c->preview_ns < READY_TIMEOUT_NS ? 1 : 2;
+}
+
 static void write_view(const char *path, int64_t mono_ns, uint32_t number) {
     static uint8_t b[32 + 8 * (12 + PIXELS * 3)];
     char tmp[1100];
@@ -344,15 +396,15 @@ static void write_view(const char *path, int64_t mono_ns, uint32_t number) {
     for (int k = 0; k < n_cams; k++, p += 12 + PIXELS * 3) {
         cam_t *c = &cams[k];
         p[0] = (uint8_t)c->port;
-        p[1] = c->ok ? 1 : c->connected ? 2 : 0;
-        if (!c->ok) continue;
+        p[1] = (uint8_t)c->view_state;
+        if (c->view_state != 1) continue;
         put_float(put_float(p + 4, c->min), c->max);
         paint(c->to, c->min, c->max, p + 12);
     }
     FILE *f = begin(path, tmp, sizeof tmp);
     if (!f) return;
     fwrite(b, 1, (size_t)(p - b), f);
-    finish(f, tmp, path);
+    finish(f, tmp, path, 0);
 }
 
 static void put_ports(FILE *f, const int found[8]) {
@@ -377,18 +429,21 @@ static void write_status(const char *path, const char *mode, const char *error, 
         fprintf(f, ", \"ports_with_a_camera\": ");
         put_ports(f, found);
         fprintf(f, ", \"cameras\": [");
+        int64_t now = now_ns(CLOCK_MONOTONIC);
         for (int k = 0; k < n_cams; k++) {
             cam_t *c = &cams[k];
+            int state = preview_state(c, now);
             int settling = c->connected && (c->halves[0] < SETTLE || c->halves[1] < SETTLE);
             fprintf(f, "%s{\"port\": %d, \"state\": \"%s\"", k ? ", " : "", c->port,
-                    !c->connected ? "no camera" : settling ? "starting" : c->ok ? "ok" : "no image");
-            if (c->ok) fprintf(f, ", \"min_c\": %.1f, \"max_c\": %.1f", c->min, c->max);
+                     !c->connected ? "no camera" : settling ? "starting" :
+                     state == 1 ? "ok" : "no image");
+            if (state == 1) fprintf(f, ", \"min_c\": %.1f, \"max_c\": %.1f", c->min, c->max);
             fprintf(f, ", \"read_errors\": %llu}", (unsigned long long)c->read_errors);
         }
         fputc(']', f);
     }
     fprintf(f, "}\n");
-    finish(f, tmp, path);
+    finish(f, tmp, path, 0);
 }
 
 /* ------------------------------------------------------------------ main */
@@ -400,11 +455,18 @@ static void usage(const char *me) {
            "  -s, --seconds N      stop after N seconds\n"
            "      --ports LIST     mux ports of the cameras, from left to right (default 2,5,4)\n"
            "      --format F       json = temperatures (default), tif = display colours only\n"
-           "      --view FILE      replace FILE with the newest pictures, 4 times a second\n"
+           "      --view FILE      replace FILE with new pictures or camera states\n"
            "      --status FILE    once a second, write a small JSON status to FILE\n"
            "      --min-free-gb N  stop recording below this much free disk (default 2)\n"
            "      --probe          list the mux ports that have a camera, then exit\n"
-           "Exit code: 0 clean; 2 wrong options; 3 images were dropped (disk too slow); 4 no camera.\n", me);
+           "Exit codes: 0 clean; 1 failure; 2 wrong options; 3 dropped images; 4 no camera; 5 low storage.\n", me);
+}
+
+static int parse_nonnegative(const char *text, double *value) {
+    char *end;
+    errno = 0;
+    *value = strtod(text, &end);
+    return errno || end == text || *end || !isfinite(*value) || *value < 0;
 }
 
 /* "2,5,4" -> cams[]; the order is kept. 0, or -1 if it is not one to eight different digits 0..7 with commas. */
@@ -432,16 +494,24 @@ int main(int argc, char **argv) {
         switch (opt) {
         case 'o': out = optarg; break;
         case 'l': live = 1; break;
-        case 's': seconds = atof(optarg); break;
+        case 's':
+            if (parse_nonnegative(optarg, &seconds)) { fputs("error: invalid --seconds\n", stderr); return 2; }
+            break;
         case 1: ports = optarg; break;
         case 2: format = optarg; break;
         case 3: view = optarg; break;
         case 4: status = optarg; break;
-        case 5: min_free_gb = atof(optarg); break;
+        case 5:
+            if (parse_nonnegative(optarg, &min_free_gb)) { fputs("error: invalid --min-free-gb\n", stderr); return 2; }
+            break;
         case 6: probe = 1; break;
         case 'h': usage(argv[0]); return 0;
         default: return 2;
         }
+    }
+    if (optind != argc || (probe && (out || live)) || (out && (!*out || strlen(out) > 950))) {
+        fputs("error: invalid output path or extra arguments\n", stderr);
+        return 2;
     }
     if (parse_ports(ports)) { fprintf(stderr, "error: --ports must be different digits from 0 to 7 with commas, like 2,5,4\n"); return 2; }
     if (strcmp(format, "json") && strcmp(format, "tif")) { fprintf(stderr, "error: --format must be json or tif\n"); return 2; }
@@ -458,17 +528,32 @@ int main(int argc, char **argv) {
     if (access(I2C_DEVICE, R_OK | W_OK))
         snprintf(error, sizeof error, errno == EACCES ? "no permission to use " I2C_DEVICE " (is this user in the group i2c?)"
                                                       : "I2C is off on this Pi: there is no " I2C_DEVICE);
-    else if (!mux_answers())
-        snprintf(error, sizeof error, "the thermal mux does not answer (address 0x%02X on " I2C_DEVICE "): check its cable and power", MUX_ADDR);
     else {
-        MLX90640_I2CInit();
+        MLX90640_I2CSetDeadline(now_ns(CLOCK_MONOTONIC) + TRANSFER_BUDGET_NS);
+        int mux = MLX90640_I2CInit() == 0 ? MLX90640_I2CProbeMux() : -1;
+        MLX90640_I2CSetDeadline(0);
+        if (mux < 0) {
+            if (g_stop) return 0;
+            const char *message = "Could not open or lock the thermal bus.";
+            fprintf(stderr, "%s\n", message);
+            write_status(status, "off", message, 0, NULL);
+            return 1;
+        }
+        if (!mux) {
+            snprintf(error, sizeof error, "the thermal mux does not answer (address 0x%02X on " I2C_DEVICE "): check its cable and power", MUX_ADDR);
+            fprintf(stderr, "%s\n", error);
+            write_status(status, "off", error, 0, NULL);
+            return EXIT_NO_CAMERA;
+        }
         int n = scan(found);
+        if (g_stop) return 0;
         if (probe) {
             for (int p = 0; p < 8; p++) printf("  port %d: %s\n", p, found[p] ? "camera" : "-");
             return n ? 0 : EXIT_NO_CAMERA;
         }
         for (int k = 0; k < n_cams; k++) {
-            if (connect_cam(&cams[k]) == 0) connected++;
+            if (g_stop) return 0;
+            if (found[cams[k].port] && connect_cam(&cams[k]) == 0) connected++;
             else lose(&cams[k], "not found");
         }
         if (!connected) {
@@ -492,24 +577,48 @@ int main(int argc, char **argv) {
     sigaddset(&stop_signals, SIGINT);
     sigaddset(&stop_signals, SIGTERM);
     W.tif = !strcmp(format, "tif");
+    int failure = 0;
     if (out) {
+        failure = check_storage(out, min_free_gb);
+        if (failure) {
+            const char *message = failure == EXIT_LOW_STORAGE ? "disk almost full" : "cannot check free storage";
+            fprintf(stderr, "%s\n", message);
+            write_status(status, "off", message, 0, NULL);
+            return failure;
+        }
         char path[1100];
         snprintf(path, sizeof path, "%s/frames.csv", out);
-        if (mkdir_p(out) || !(W.csv = fopen(path, "w"))) {
+        if (mkdir_p(out) || !(W.csv = fopen(path, "wx"))) {
+            int exit_code = storage_exit(errno);
             snprintf(error, sizeof error, "cannot write to %s: %s", out, strerror(errno));
             fprintf(stderr, "error: %s\n", error);
             write_status(status, "off", error, 0, NULL);
-            return 1;
+            return exit_code;
         }
-        fprintf(W.csv, "idx,port,mono_ns,wall_ms,min_c,max_c,avg_c,sensor_c,file\n");
+        /* Unbuffered so a failed row cannot be written again after truncation. */
+        if (setvbuf(W.csv, NULL, _IONBF, 0) != 0 ||
+            fputs("idx,port,mono_ns,wall_ms,min_c,max_c,avg_c,sensor_c,file\n", W.csv) == EOF) {
+            int exit_code = storage_exit(errno);
+            fclose(W.csv);
+            unlink(path);
+            write_status(status, "off", "cannot write frames.csv", 0, NULL);
+            return exit_code;
+        }
         W.dir = out;
         pthread_sigmask(SIG_BLOCK, &stop_signals, &before);     /* signals go to the main thread */
-        pthread_create(&writer_thread, NULL, writer, NULL);
+        int created = pthread_create(&writer_thread, NULL, writer, NULL);
         pthread_sigmask(SIG_SETMASK, &before, NULL);
+        if (created) {
+            fclose(W.csv);
+            write_status(status, "off", "cannot start thermal writer", 0, NULL);
+            return 1;
+        }
     }
     const char *mode = out ? "recording" : "live", *reason = "signal";
     const int64_t start_mono = now_ns(CLOCK_MONOTONIC), start_wall = now_ns(CLOCK_REALTIME);
     int64_t last_status = start_mono;
+    int64_t next_view = start_mono;
+    int64_t view_stamp = start_mono;
     uint32_t rounds = 0, rounds_then = 0;
     write_status(status, mode, NULL, 0, found);
     printf("mlxget_pi: %d of %d cameras, 4 images/s each, %s\n", connected, n_cams, out ? out : "live only");
@@ -517,45 +626,65 @@ int main(int argc, char **argv) {
     /* ---- one round = one (half) image from every camera, one after the other */
     while (!g_stop) {
         int64_t now = now_ns(CLOCK_MONOTONIC);
-        if (seconds > 0 && now - start_mono >= (int64_t)(seconds * 1e9)) { reason = "time is up"; break; }
+        if (seconds > 0 && (now - start_mono) / 1e9 >= seconds) { reason = "time is up"; break; }
 
-        int any = 0;
-        pthread_sigmask(SIG_BLOCK, &stop_signals, &before);     /* as on the Jetson: a signal must not cut a transfer */
-        for (int k = 0; k < n_cams; k++) {
+        int any = 0, active = 0;
+        for (int k = 0; k < n_cams && !g_stop; k++) {
             cam_t *c = &cams[k];
             if (!c->connected && now >= c->retry_at) {
-                scan(found);
-                if (connect_cam(c) == 0) fprintf(stderr, "mlxget_pi: thermal camera on port %d is back\n", c->port);
+                if (connect_cam(c) == 0) {
+                    found[c->port] = 1;
+                    fprintf(stderr, "mlxget_pi: thermal camera on port %d is back\n", c->port);
+                }
                 else lose(c, "still not found");
             }
             read_cam(c);
+            if (!c->connected) found[c->port] = 0;
+            update(c);
+            if (out && c->ok) save(c, c->mono_ns, c->wall_ms);
             any |= c->ok;
+            active += c->connected;
         }
-        pthread_sigmask(SIG_SETMASK, &before, NULL);
-        /* one time stamp per round, after its last camera, as on the Jetson: its 0.4 s correction was measured so */
-        const int64_t mono = now_ns(CLOCK_MONOTONIC), wall_ms = now_ns(CLOCK_REALTIME) / 1000000;
-        for (int k = 0; k < n_cams; k++) {
-            update(&cams[k]);
-            if (out && cams[k].ok) save(&cams[k], mono, wall_ms);
+        const int64_t mono = now_ns(CLOCK_MONOTONIC);
+        if (mono >= next_view || (out && !active)) {
+            int changed = next_view == start_mono;
+            int64_t newest = view_stamp;
+            for (int k = 0; k < n_cams; k++) {
+                cam_t *c = &cams[k];
+                int state = preview_state(c, mono);
+                changed |= state != c->view_state;
+                c->view_state = state;
+                if (state == 1 && c->preview_ns > newest) newest = c->preview_ns;
+            }
+            if (newest > view_stamp) {
+                rounds++;
+                changed = 1;
+            }
+            view_stamp = newest;
+            if (view && changed) write_view(view, view_stamp, rounds);
+            next_view = mono + 225000000;
         }
-        if (view) write_view(view, mono, rounds);
-        rounds++;
+        if (out && !active && !g_stop) {
+            failure = EXIT_NO_CAMERA;
+            reason = "all thermal cameras lost";
+            fprintf(stderr, "error: %s\n", reason);
+            break;
+        }
 
         if (mono - last_status >= 1000000000LL) {
             write_status(status, mode, NULL, (rounds - rounds_then) / ((mono - last_status) / 1e9), found);
             last_status = mono;
             rounds_then = rounds;
-            struct statvfs fs;
-            if (out && statvfs(out, &fs) == 0 && (double)fs.f_bavail * (double)fs.f_frsize < min_free_gb * 1e9) {
-                reason = "disk almost full";
+            if (out && (failure = check_storage(out, min_free_gb))) {
+                reason = failure == EXIT_LOW_STORAGE ? "disk almost full" : "cannot check free storage";
                 break;
             }
-            pthread_mutex_lock(&W.mu);
-            int failed = W.error;
-            pthread_mutex_unlock(&W.mu);
-            if (failed) { reason = "write error"; break; }
         }
-        if (!any) usleep(100000);       /* nobody answers: do not ask again at once */
+        pthread_mutex_lock(&W.mu);
+        int write_error = W.error;
+        pthread_mutex_unlock(&W.mu);
+        if (write_error) { failure = storage_exit(write_error); reason = "write error"; break; }
+        if (!any && !g_stop) usleep(5000);
     }
 
     /* ---- finish */
@@ -565,13 +694,14 @@ int main(int argc, char **argv) {
         pthread_cond_signal(&W.cv);
         pthread_mutex_unlock(&W.mu);
         pthread_join(writer_thread, NULL);
-        fclose(W.csv);
+        if (fclose(W.csv) != 0 && !W.error) W.error = errno ? errno : EIO;
+        if (W.error) { failure = storage_exit(W.error); reason = "write error"; }
         const int64_t stop_mono = now_ns(CLOCK_MONOTONIC), stop_wall = now_ns(CLOCK_REALTIME);
         uint64_t odd = 0;
         for (int k = 0; k < n_cams; k++) odd += cams[k].implausible;
-        char path[1100];
+        char path[1100], tmp[1200];
         snprintf(path, sizeof path, "%s/run.json", out);
-        FILE *j = fopen(path, "w");
+        FILE *j = begin(path, tmp, sizeof tmp);
         if (j) {
             fprintf(j, "{\n  \"recorder\": \"mlxget_pi\",\n  \"version\": \"" VERSION "\",\n  \"camera\": \"MLX90640\",\n  \"size\": [32, 24],\n");
             fprintf(j, "  \"bus\": \"" I2C_DEVICE "\",\n  \"mux_address\": \"0x%02X\",\n  \"format\": \"%s\",\n", MUX_ADDR, format);
@@ -589,12 +719,16 @@ int main(int argc, char **argv) {
                     (long long)(start_wall / 1000000), (long long)start_mono);
             fprintf(j, "  \"stop_wall_ms\": %lld,\n  \"stop_mono_ns\": %lld,\n", (long long)(stop_wall / 1000000), (long long)stop_mono);
             fprintf(j, "  \"duration_s\": %.1f,\n  \"stop_reason\": \"%s\",\n", (stop_mono - start_mono) / 1e9, reason);
-            fprintf(j, "  \"clock\": \"mono_ns = CLOCK_MONOTONIC (the clock of evtget and rgbget_pi) and wall_ms = Unix ms, both when "
-                       "the round's last camera was read. The scene is about 0.4 s older (Jetson, 2026-11-19); sync.csv corrects that.\"\n}\n");
-            fclose(j);
+            fprintf(j, "  \"timestamp_basis\": \"per_camera_after_read\",\n");
+            fprintf(j, "  \"clock\": \"mono_ns = CLOCK_MONOTONIC and wall_ms = Unix ms, both sampled after each camera read. "
+                       "Sensor exposure timing on the Pi has not been calibrated.\"\n}\n");
+        }
+        if ((!j || finish(j, tmp, path, 0) != 0) && !failure) {
+            failure = storage_exit(errno);
+            reason = "could not save run.json";
         }
         printf("mlxget_pi: %llu images saved, %llu dropped, %s\n", (unsigned long long)W.saved, (unsigned long long)W.dropped, reason);
     }
-    write_status(status, "off", NULL, 0, NULL);
-    return W.dropped ? EXIT_DROPPED : W.error ? 1 : 0;
+    write_status(status, "off", failure ? reason : NULL, 0, NULL);
+    return failure ? failure : W.dropped ? EXIT_DROPPED : 0;
 }

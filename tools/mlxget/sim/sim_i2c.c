@@ -12,6 +12,7 @@
  *   SIM_LOST=5:3-6       the camera on port 5 does not answer from second 3 to 6 (after the start)
  *   SIM_STUCK=4:2-9      the camera on port 4 answers but finishes no image in that time
  *   SIM_NAN=5:3-4        the camera on port 5 delivers raw numbers that make no sense in that time
+ *   SIM_LOCK_BUSY=1      another process holds the bus lock
  *   SIM_STILL=1          nothing moves (the scene of sim_scene at t = 0)
  */
 #define SIM_I2C_C
@@ -19,6 +20,7 @@
 
 #include <errno.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,7 +41,7 @@ typedef struct {
 
 static sim_cam_t C[8];
 static uint8_t mux_reg;
-static int set_up;
+static int set_up, locked;
 static double t0;
 
 static double now_s(void) {
@@ -48,12 +50,12 @@ static double now_s(void) {
     return (double)ts.tv_sec + ts.tv_nsec / 1e9;
 }
 
-/* "5:3-6" in the environment variable `name`: is that so for this port now? */
+/* "5:3-6" in the environment variable `name`: is that so for this port now? -1 means all ports. */
 static int during(const char *name, int port) {
     const char *s = getenv(name);
     int p;
     double a, b, t = now_s() - t0;
-    return s && sscanf(s, "%d:%lf-%lf", &p, &a, &b) == 3 && p == port && t >= a && t < b;
+    return s && sscanf(s, "%d:%lf-%lf", &p, &a, &b) == 3 && (p == port || p == -1) && t >= a && t < b;
 }
 
 /* The temperature a camera sees at column x, row y: a room at 20 + port degrees and a warm 8 x 6 patch of 34 degrees. */
@@ -150,13 +152,22 @@ int sim_open(const char *path, int flags) {
     start();
     return sim_access(path, 0) ? -1 : FD;
 }
-int sim_close(int fd) { return fd == FD ? 0 : close(fd); }
-int sim_flock(int fd, int op) { return fd == FD ? 0 : flock(fd, op); }
+int sim_close(int fd) {
+    if (fd != FD) return close(fd);
+    locked = 0;
+    return 0;
+}
+int sim_flock(int fd, int op) {
+    if (fd != FD) return flock(fd, op);
+    if (op != LOCK_UN && getenv("SIM_LOCK_BUSY")) { errno = EWOULDBLOCK; return -1; }
+    locked = op != LOCK_UN;
+    return 0;
+}
 
 int sim_ioctl(int fd, unsigned long req, void *arg) {
     struct i2c_rdwr_ioctl_data *d = arg;
     unsigned reg = 0, bytes = 0;
-    if (fd != FD || req != I2C_RDWR) { errno = EINVAL; return -1; }
+    if (fd != FD || req != I2C_RDWR || !locked) { errno = EINVAL; return -1; }
     for (uint32_t k = 0; k < d->nmsgs; k++) {
         struct i2c_msg *m = &d->msgs[k];
         bytes += m->len + 1u;
