@@ -74,7 +74,8 @@ class Dash:
                 os.environ, **dict(dict(DALIL_PORT=str(self.port), DALIL_DATA=str(self.data), DALIL_EVTGET=str(fake), DALIL_SETUP="/none", DALIL_EVT_DEVICE="none",
                                         DALIL_EVT_VIEW=d("evt.bin"), DALIL_STATUS=d("evt.json"), DALIL_SETTINGS=d("settings.json"), DALIL_RGB_ARGS="--fake",
                                         DALIL_RGBGET=str(HERE.parent / "rgbget/rgbget_pi.py"), DALIL_RGB_PREVIEW=d("rgb.jpg"), DALIL_RGB_STATUS=d("rgb.json"),
-                                        DALIL_MLXGET=str(MLXGET / "mlxget_sim"), DALIL_THERMAL_VIEW=d("th.bin"), DALIL_THERMAL_STATUS=d("th.json")), **env)))
+                                        DALIL_MLXGET=str(MLXGET / "mlxget_sim"), DALIL_THERMAL_VIEW=d("th.bin"), DALIL_THERMAL_STATUS=d("th.json"),
+                                        DALIL_IMU_ARGS="--fake", DALIL_IMU_STATUS=d("imu.json")), **env)))
         unittest.addModuleCleanup(self.close)
 
     def get(self, path, post=False):
@@ -117,7 +118,7 @@ class Dash:
         self.during[g] = self.json("/api/status"), self.json("/api/recordings")      # while it runs
         self.json("/api/stop", post=True)
         end = time.monotonic() + 10
-        while time.monotonic() < end and "sync" not in json.loads((self.data / g / "run.json").read_text()):
+        while time.monotonic() < end and b'"sync"' not in (self.data / g / "run.json").read_bytes():   # may be half written
             time.sleep(.1)
         return self.data / g
 
@@ -141,7 +142,11 @@ def full():
     d.changed = d.wait(lambda s: ok(3)(s) and [c["port"] for c in s["thermal"]["status"]["cameras"]] == [4, 5, 2])
     d.flat = d.frame("thermal")
     d.reset = d.json("/api/settings?reset=thermal", post=True)
-    d.json("/api/settings?record_thermal=0", post=True)
+    d.imu_live = d.wait(lambda s: s["imu"]["status"].get("hz"))
+    d.imu_answers = {q: d.json("/api/settings?" + q, post=True) for q in ("imu_port=8", "imu_port=5")}
+    d.imu_wrong = d.wait(lambda s: s["imu"]["error"])
+    d.imu_reset = d.json("/api/settings?reset=imu", post=True)
+    d.json("/api/settings?record_thermal=0&record_imu=0", post=True)
     d.g_off = d.record(2)
     d.json("/api/settings?record_evt=0&rgb_detect=fake&rgb_detect_show=0", post=True)
     d.g_rgb = d.record(2)
@@ -159,7 +164,7 @@ def missing():
 
 
 def none():
-    d = Dash("none", DALIL_MLXGET="/not/there")
+    d = Dash("none", DALIL_MLXGET="/not/there", DALIL_IMUGET="/not/there")
     d.live = d.wait(lambda s: s["rgb"]["mode"] == "live" and s["rgb"]["status"])
     d.g = d.record(2)
     return d
@@ -289,6 +294,41 @@ class ThreeCameras(unittest.TestCase):
             self.assertFalse(any("interrupted" in path for path in names))
 
 
+class Imu(unittest.TestCase):
+    d = property(lambda self: D["full"])
+
+    def test_live(self):
+        q = self.d.imu_live["imu"]
+        self.assertEqual((q["available"], q["mode"], q["error"], q["status"]["state"]), (True, "live", "", "ok"))
+        self.assertAlmostEqual(q["status"]["accel"][0], -9.81, 1)
+        self.assertTrue(80 < q["status"]["hz"] < 120)
+
+    def test_recording(self):
+        g = self.d.g
+        self.assertEqual(self.d.during[g.name][0]["imu"]["mode"], "recording")
+        run = json.loads((g / "run.json").read_text())
+        self.assertEqual((run["imu"]["mux_port"], run["imuget_exit_code"]), (3, 0))
+        d = g / ("imu-" + g.name)
+        for name, least in (("accel", 450), ("gyro", 450), ("mag", 40)):                      # about 6 s
+            with open(d / (name + ".csv"), newline="") as f:
+                rows = list(csv.DictReader(f))
+            t = [int(r["mono_ns"]) for r in rows]
+            self.assertGreater(len(t), least)
+            self.assertEqual(t, sorted(set(t)))
+            self.assertGreaterEqual(t[0], run["start_click_mono_ns"])
+        row = {r["name"]: r for r in self.d.json("/api/recordings")}["imu-" + g.name]
+        self.assertEqual((row["state"], row["files"]), ("done", 4))
+        self.assertIn("imu-%s/run.json" % g.name, self.d.json("/api/run/" + g.name))
+
+    def test_settings_and_box_not_ticked(self):
+        self.assertEqual(self.d.imu_answers["imu_port=8"]["http"], 400)
+        self.assertIn("found one on port 3", self.d.imu_wrong["imu"]["error"])
+        self.assertEqual(self.d.imu_reset["imu_port"], "3")
+        g = self.d.g_off
+        self.assertFalse((g / ("imu-" + g.name)).exists())
+        self.assertIsNone(json.loads((g / "run.json").read_text())["imu"])
+
+
 class Faults(unittest.TestCase):
     def test_one_camera_missing(self):
         d = D["missing"]
@@ -310,7 +350,7 @@ class Faults(unittest.TestCase):
 
     def test_without_the_recorder(self):
         d = D["none"]
-        self.assertFalse(d.live["thermal"]["available"])
+        self.assertFalse(d.live["thermal"]["available"] or d.live["imu"]["available"])
         self.assertFalse((d.g / ("thermal-" + d.g.name)).exists())
         self.assertIsNone(json.loads((d.g / "run.json").read_text())["thermal"])
 
@@ -327,7 +367,7 @@ class RecordingLifecycle(unittest.TestCase):
             d, DATA=root, SETTINGS=root / "settings.json", STATUS=str(root / "evt.json"),
             LIVE_LOG=str(root / "evt.log"), SETUP="/none", MIN_FREE_GB=0,
             CLOSING=threading.Event(), EVT_DEV={"path": "fake"}, EVT_PAINTS={"ok": True}, EVT_ROI={"ok": True},
-            REC=d.Recorder(), RGBREC=d.RgbRecorder(), THERMREC=d.ThermalRecorder(),
+            REC=d.Recorder(), RGBREC=d.RgbRecorder(), THERMREC=d.ThermalRecorder(), IMUREC=d.ImuRecorder(),
             find_evt_device=Mock(return_value=("fake", "")), evtget_can=Mock(return_value=(True, True)),
             device_readings=Mock(return_value=({}, {}))))
         self.enterContext(patch.object(d, "CFG", d.Settings()))
@@ -369,7 +409,7 @@ class RecordingLifecycle(unittest.TestCase):
         return handler.send_response.call_args.args[0], handler.wfile.getvalue()
 
     def start(self, evt=True, rgb=True, thermal=True):
-        self.d.CFG.change(dict(record_evt=evt, record_rgb=rgb, record_thermal=thermal))
+        self.d.CFG.change(dict(record_evt=evt, record_rgb=rgb, record_thermal=thermal, record_imu=False))
         code, body = self.request("/api/start", post=True)
         self.assertEqual(code, 200, body)
         return json.loads(body)["group"]
@@ -473,18 +513,18 @@ class Shutdown(unittest.TestCase):
     def test_no_recorder_is_started_again_while_closing(self):
         """The watcher brings a stopped live view back within a second; after stop_all it must not."""
         code = ("import threading, time, dashboard as d\n"
-                "for r in (d.RGBREC, d.THERMREC):\n"
+                "for r in (d.RGBREC, d.THERMREC, d.IMUREC):\n"
                 "    r.start_live(); assert r.proc\n"
                 "    threading.Thread(target=r.watch, daemon=True).start()\n"
                 "    r.stop_all()\n"
                 "time.sleep(2.5)\n"
-                "back = [r.NAME for r in (d.RGBREC, d.THERMREC) if r.proc]\n"
-                "for r in (d.RGBREC, d.THERMREC): r._stop_proc(10)\n"
+                "back = [r.NAME for r in (d.RGBREC, d.THERMREC, d.IMUREC) if r.proc]\n"
+                "for r in (d.RGBREC, d.THERMREC, d.IMUREC): r._stop_proc(10)\n"
                 "print('started again:', back)")
         tmp = Path(TMP.name) / "shutdown"
         tmp.mkdir()
-        env = dict(os.environ, DALIL_RGB_ARGS="--fake", DALIL_MLXGET=str(MLXGET / "mlxget_sim"), DALIL_SETTINGS=str(tmp / "s.json"),
-                   **{"DALIL_" + k: str(tmp / k) for k in ("STATUS", "RGB_STATUS", "RGB_PREVIEW", "THERMAL_STATUS", "THERMAL_VIEW")})
+        env = dict(os.environ, DALIL_RGB_ARGS="--fake", DALIL_IMU_ARGS="--fake", DALIL_MLXGET=str(MLXGET / "mlxget_sim"), DALIL_SETTINGS=str(tmp / "s.json"),
+                   **{"DALIL_" + k: str(tmp / k) for k in ("STATUS", "RGB_STATUS", "RGB_PREVIEW", "THERMAL_STATUS", "THERMAL_VIEW", "IMU_STATUS")})
         r = subprocess.run([sys.executable, "-c", code], cwd=HERE, env=env, preexec_fn=heed_ctrl_c, capture_output=True, text=True, timeout=40)
         self.assertEqual(r.stdout.strip(), "started again: []", r.stderr)
 

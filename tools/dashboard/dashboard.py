@@ -20,6 +20,9 @@ What it does
     images into ~/data/<group>/thermal-<group>/ in the Jetson's files. If one camera is missing, the
     others go on and the page says which one it is. Without the program (not built) the page has no
     thermal part.
+  * IMU (Adafruit 9-DOF on a socket of the same mux): tools/imuget/imuget_pi.py shows its numbers live and,
+    when "IMU" is ticked, saves them into ~/data/<group>/imu-<group>/ (accel.csv, gyro.csv, mag.csv) with the
+    same kernel clock. It is not in sync.csv: match it by mono_ns.
   * Status: recording time, events/s, MB/s, dropped buffers, power (under-voltage flags,
     input voltage when readable), temperature, disk space, Wi-Fi.
   * After Stop: sync-<group>/sync.csv pairs every RGB image with the event data and the thermal images
@@ -40,8 +43,8 @@ What it does
   * The recordings list groups streams by session; Details shows the files and settings for a run.
 
 Only Python's standard library + numpy + Pillow. Settings can be changed with
-environment variables (DALIL_PORT, DALIL_DATA, DALIL_EVTGET; DALIL_RGB=0 or DALIL_THERMAL=0 to hide
-the RGB or the thermal cameras). The camera settings' first values can be given the same way
+environment variables (DALIL_PORT, DALIL_DATA, DALIL_EVTGET; DALIL_RGB=0, DALIL_THERMAL=0 or DALIL_IMU=0
+to hide the RGB camera, the thermal cameras or the IMU). The camera settings' first values can be given the same way
 (DALIL_FORMAT, DALIL_ERC, DALIL_VIEW_FPS, DALIL_ROTATE, DALIL_MIRROR, DALIL_RGB_SIZE, DALIL_RGB_FPS,
 DALIL_RGB_FORMAT, DALIL_RGB_ROTATE, DALIL_THERMAL_PORTS, DALIL_THERMAL_ROTATE); what is chosen on the
 page replaces them.
@@ -116,6 +119,11 @@ THERMAL_PORTS = os.environ.get("DALIL_THERMAL_PORTS", "2,5,4")      # mux ports 
 THERMAL_ROTATE = os.environ.get("DALIL_THERMAL_ROTATE", "90")       # live view only: the head holds the boards upright
 THERMAL_VIEW = os.environ.get("DALIL_THERMAL_VIEW", "/dev/shm/dalil_thermal_view.bin")
 THERMAL_STATUS = os.environ.get("DALIL_THERMAL_STATUS", "/dev/shm/dalil_thermal_status.json")
+# IMU (Adafruit 9-DOF behind the same mux), recorded by tools/imuget/imuget_pi.py
+IMU = os.environ.get("DALIL_IMU", "1") == "1"            # 0 = this device has no IMU
+IMUGET = os.environ.get("DALIL_IMUGET", str(HERE.parent / "imuget" / "imuget_pi.py"))
+IMU_ARGS = os.environ.get("DALIL_IMU_ARGS", "")          # extra imuget_pi options, e.g. --fake
+IMU_STATUS = os.environ.get("DALIL_IMU_STATUS", "/dev/shm/dalil_imu_status.json")
 SETTINGS = Path(os.environ.get("DALIL_SETTINGS", HOME / ".config" / "dalil" / "dashboard.json"))
 LOGOS = HERE / "logos"                                   # ImpactLab and CMU-Q logos for the page (served, so it works offline)
 
@@ -157,7 +165,7 @@ def mux_ports(text):
 
 def _spec():
     """Every setting of the page: kind, default, range or choices, the words used in an error, and which
-    camera's live view must restart to show a change ("evt", "rgb", "thermal" or none)."""
+    camera's live view must restart to show a change ("evt", "rgb", "thermal", "imu" or none)."""
     def num(name, default, lo, hi, cam, kind="num"):
         return {"kind": kind, "default": default, "lo": lo, "hi": hi, "name": name, "cam": cam}
 
@@ -224,6 +232,8 @@ def _spec():
     sp["thermal_format"] = pick("file format", "json", ("json", "tif"), None)
     sp["thermal_rotate"] = pick("live view rotation", _first(THERMAL_ROTATE, ("0", "90", "180", "270"), "90"),
                                 ("0", "90", "180", "270"), None)
+    sp["record_imu"] = flag("IMU", True, None)
+    sp["imu_port"] = pick("IMU mux port", "3", tuple("01234567"), "imu")
     for name, lo, hi, default in EVT_BIASES:
         sp["evt_" + name] = num(name, default, lo, hi, "evt", "int")
     # region of interest: one window; the driver wants left + width and top + height at most 319
@@ -290,10 +300,10 @@ class Settings:
                 for k, sp in self.spec.items()}
 
     def change(self, asked, reset=None):
-        """Values from the page ({key: text}); reset = "evt", "rgb" or "thermal" puts that camera back to its defaults.
+        """Values from the page ({key: text}); reset = "evt", "rgb", "thermal" or "imu" puts that camera back to its defaults.
         Nothing changes if one value is wrong (ValueError). Returns the cameras whose live view must restart."""
         new = {}
-        if reset in ("evt", "rgb", "thermal"):
+        if reset in ("evt", "rgb", "thermal", "imu"):
             new.update({k: sp["default"] for k, sp in self.spec.items() if k.startswith(reset + "_")})
         for k, val in asked.items():
             if k not in self.spec:
@@ -597,7 +607,7 @@ class Recorder:
     def _start_recording(self):
         c = CFG.get()
         requested = [sensor for sensor, key in (("evt", "record_evt"), ("rgb", "record_rgb"),
-                     ("thermal", "record_thermal")) if c[key]]
+                     ("thermal", "record_thermal"), ("imu", "record_imu")) if c[key]]
         errors = {}
         event = "evt" in requested and self.event_available()
         if event:
@@ -610,7 +620,7 @@ class Recorder:
             event = bool(EVT_DEV.get("path"))
         if "evt" in requested and not event:
             errors["evt"] = self.event_error or "Event recorder unavailable."
-        for side in (RGBREC, THERMREC):
+        for side in (RGBREC, THERMREC, IMUREC):
             if side.SENSOR in requested and not side.available():
                 errors[side.SENSOR] = "%s recorder unavailable." % side.NAME
         if not requested:
@@ -650,6 +660,7 @@ class Recorder:
                                  "ranges_from": CFG.limits_from} if event else None,
                "rgb": RGBREC.settings() if RGBREC.will_record() else None,
                "thermal": THERMREC.settings() if THERMREC.will_record() else None,
+               "imu": IMUREC.settings() if IMUREC.will_record() else None,
                "settings": c,                        # everything chosen on the page for this recording
                "settings_note": "settings = the page's values at Start. What the cameras really used: "
                                 "evt-<group>/run.json camera_controls (read back from the event camera) and "
@@ -682,7 +693,7 @@ class Recorder:
                         self.proc, self.event_recording, self.event_exit = proc, True, None
                         self.event_error = ""
                     started.append("evt")
-        for side in (RGBREC, THERMREC):
+        for side in (RGBREC, THERMREC, IMUREC):
             if side.SENSOR in requested and side.SENSOR not in errors:
                 if side.start_recording(gdir):
                     started.append(side.SENSOR)
@@ -690,9 +701,9 @@ class Recorder:
                     with side.lock:
                         errors[side.SENSOR] = side.record_error or "%s recorder did not start." % side.NAME
         if not started:
-            for side in (RGBREC, THERMREC):
+            for side in (RGBREC, THERMREC, IMUREC):
                 side.take_recording()
-            for path in (gdir / "evtget.log", gdir / RGBREC.LOG, gdir / THERMREC.LOG, gdir / "run.json"):
+            for path in (gdir / "evtget.log", gdir / RGBREC.LOG, gdir / THERMREC.LOG, gdir / IMUREC.LOG, gdir / "run.json"):
                 with contextlib.suppress(OSError):
                     path.unlink()
             with contextlib.suppress(OSError):
@@ -728,7 +739,7 @@ class Recorder:
             if self.event_recording:
                 processes["evt"], self.proc = self.proc, None
                 self.event_recording = False
-            for side in (RGBREC, THERMREC):
+            for side in (RGBREC, THERMREC, IMUREC):
                 proc, code, error = side.take_recording()
                 codes[side.SENSOR] = code
                 if error:
@@ -737,8 +748,8 @@ class Recorder:
                     processes[side.SENSOR] = proc
 
         gdir = DATA / group
-        logs = {"evt": "evtget.log", "rgb": RGBREC.LOG, "thermal": THERMREC.LOG}
-        statuses = {"evt": STATUS, "rgb": RGBREC.STATUS, "thermal": THERMREC.STATUS}
+        logs = {"evt": "evtget.log", "rgb": RGBREC.LOG, "thermal": THERMREC.LOG, "imu": IMUREC.LOG}
+        statuses = {"evt": STATUS, "rgb": RGBREC.STATUS, "thermal": THERMREC.STATUS, "imu": IMUREC.STATUS}
         error = ""
         try:
             early_exits = set()
@@ -786,7 +797,7 @@ class Recorder:
 
             run.update({"stop_click_wall_ms": click_wall, "stop_click_mono_ns": click_mono, "stop_reason": reason,
                         "evtget_exit_code": codes["evt"], "rgbget_exit_code": codes["rgb"],
-                        "mlxget_exit_code": codes["thermal"], "sensor_errors": failures, "sync_state": "finalizing"})
+                        "mlxget_exit_code": codes["thermal"], "imuget_exit_code": codes["imu"], "sensor_errors": failures, "sync_state": "finalizing"})
             with RUN_JSON:
                 write_json(gdir / "run.json", run)
             if any(proc.poll() is None for proc in processes.values()):
@@ -803,7 +814,7 @@ class Recorder:
                     self.unreaped[group] = pending
                 if error:
                     self.finalize_errors[group] = error
-                for side in (RGBREC, THERMREC):
+                for side in (RGBREC, THERMREC, IMUREC):
                     side.finish_recording()
                 self.sensor_errors, self.error = failures, error
                 self.event_exit, self.run = None, None
@@ -850,7 +861,7 @@ class Recorder:
                 recorders_active = self.event_recording
                 exits = [self.event_exit]
                 if group:
-                    for side in (RGBREC, THERMREC):
+                    for side in (RGBREC, THERMREC, IMUREC):
                         with side.lock:
                             exits.append(side.rec_code)
                             recorders_active = recorders_active or side.mode == "recording"
@@ -1122,11 +1133,26 @@ class ThermalRecorder(SideRecorder):
         return [MLXGET, "--ports", c["thermal_ports"], "--format", c["thermal_format"], "--view", THERMAL_VIEW, "--status", THERMAL_STATUS]
 
 
+class ImuRecorder(SideRecorder):
+    """The IMU behind the same mux: imuget_pi."""
+    SENSOR, NAME, LOG, STATUS, WANT = "imu", "IMU", "imuget.log", IMU_STATUS, "record_imu"
+
+    def available(self):
+        return IMU and os.path.exists(IMUGET)
+
+    def settings(self):
+        return {"recorder": "imuget_pi", "mux_port": int(CFG["imu_port"])}
+
+    def command(self):
+        return [sys.executable, "-u", IMUGET, "--port", CFG["imu_port"], "--status", IMU_STATUS] + shlex.split(IMU_ARGS)
+
+
 CFG = Settings()
 LIVE_LOG = STATUS + ".log"       # what evtget printed in the live view (why it stopped, if it did)
 REC = Recorder()
 RGBREC = RgbRecorder()
 THERMREC = ThermalRecorder()
+IMUREC = ImuRecorder()
 
 
 # ---------------------------------------------------------------- live view
@@ -1394,6 +1420,8 @@ def recording_ready(sensor, status, directory=None):
         if directory is not None:
             with contextlib.suppress(OSError):
                 return (directory / "events.raw").stat().st_size > 0
+    elif sensor == "imu":
+        return status.get("mode") == "recording" and bool(status.get("samples"))
     else:
         if status.get("mode") == "recording":
             return True
@@ -1427,7 +1455,7 @@ def recording_order(group):
 
 
 def recordings():
-    """One row per sensor folder (evt-, rgb-, thermal-, sync-<group>), newest recording first."""
+    """One row per sensor folder (evt-, rgb-, thermal-, imu-, sync-<group>), newest recording first."""
     out = []
     for g in groups():
         with REC.lock:
@@ -1448,7 +1476,7 @@ def recordings():
                  "session_note": session_note}
         start_mono, stop_mono = run.get("start_click_mono_ns"), run.get("stop_click_mono_ns")
         clicks_s = (stop_mono - start_mono) / 1e9 if start_mono and stop_mono else (stop - start) / 1000 if start and stop else None
-        for sensor, side in (("evt", None), ("rgb", RGBREC), ("thermal", THERMREC)):
+        for sensor, side in (("evt", None), ("rgb", RGBREC), ("thermal", THERMREC), ("imu", IMUREC)):
             q = {}
             sensor_error = errors.get(sensor)
             if active and side:
@@ -1471,7 +1499,7 @@ def recordings():
                     annotations = r.get("annotations") or {}
                     files += bool(r.get("detection")) + (annotations.get("saved") or 0) + bool(annotations.get("index"))
                 dropped = r.get("frames_dropped_queue_full") or 0
-            elif side and active:
+            elif side and active and sensor != "imu":
                 files, size, dropped = q.get("saved"), (q.get("mb_written") or 0) * 1e6, q.get("dropped") or 0
             else:
                 files, size = dir_stats(d)
@@ -1641,6 +1669,10 @@ summary { min-height: var(--tap); padding: .65rem 0; cursor: pointer; }
 }
 #cams-thermal strong { display: block; color: var(--ink); }
 #cams-thermal .gone, .st.running { color: var(--red); }
+#imu-now { width: 100%; border-collapse: collapse; font-size: .9375rem; font-variant-numeric: tabular-nums; }
+#imu-now th, #imu-now td { padding: .35rem .4rem; text-align: left; font-weight: 400; border-top: 1px solid var(--rule); }
+#imu-now thead th { border: 0; font-weight: 600; }
+#imu-now .num { text-align: right; }
 .st, .feed-note { color: var(--muted); font-size: .875rem; font-weight: 400; }
 .st.live { color: var(--green); }
 .feed-note { margin-top: .35rem; }
@@ -1690,7 +1722,8 @@ summary { min-height: var(--tap); padding: .65rem 0; cursor: pointer; }
  .sensor-options { gap: 0 1.5rem; }
  #btn-start, #btn-stop { min-width: 12rem; width: auto; }
  .feeds { grid-template-columns: minmax(0, 3fr) minmax(0, 4fr); gap: 1.5rem; }
- #card-thermal { grid-column: 1/-1; }
+ #card-thermal, #card-imu { grid-column: 1/-1; }
+ #imu-now { max-width: 46rem; }
  .feeds:has(#card-rgb[hidden]) #card-thermal { grid-column: auto; }
 }
 @media (min-width: 64rem) {
@@ -1718,6 +1751,7 @@ summary { min-height: var(--tap); padding: .65rem 0; cursor: pointer; }
 <label class="svc-toggle"><input type="checkbox" id="sel-evt" aria-label="Event camera" checked disabled> Event</label>
 <label class="svc-toggle" id="rgb-toggle" hidden><input type="checkbox" id="sel-rgb" aria-label="RGB camera"> RGB</label>
 <label class="svc-toggle" id="thermal-toggle" hidden><input type="checkbox" id="sel-thermal" aria-label="Thermal cameras"> Thermal</label>
+<label class="svc-toggle" id="imu-toggle" hidden><input type="checkbox" id="sel-imu"> IMU</label>
 </div>
 </fieldset>
 <div class="actions">
@@ -1744,6 +1778,12 @@ summary { min-height: var(--tap); padding: .65rem 0; cursor: pointer; }
 <p class="set-row"><button type="button" id="reset-thermal" class="reset">Thermal cameras back to defaults</button> <span id="msg-thermal" class="muted" role="status"></span></p>
 <p class="hint">Each camera saves 4 images per second of 32 &times; 24 temperatures, in the Jetson's files. "Mux ports" are the numbers printed next to the mux sockets the cameras are plugged into, from the left camera to the right one. Temperatures (JSON) are the data for measuring and training; color images (TIFF) only show the picture and cannot be turned back into temperatures.</p>
 <p class="hint">In the live view each camera's colors run from its own coldest point (blue) to its warmest (red), so the same color can mean different temperatures in two pictures. The rotation only turns the live view, not the saved files. The first images of a recording come after about 1.5 seconds, when the cameras have settled.</p>
+</div>
+<div id="imu-settings" hidden>
+<h3>IMU</h3>
+<form id="f-imu" class="fields" onsubmit="return false"></form>
+<p class="set-row"><button type="button" id="reset-imu" class="reset">IMU back to defaults</button> <span id="msg-imu" class="muted" role="status"></span></p>
+<p class="hint">The IMU measures movement: acceleration and turning about 100 times per second, and the compass about 10 times. "Mux port" is the number printed next to the mux socket it is plugged into. X, Y and Z are the directions printed on the board; in the sensor head X points down, Y to the wearer's left and Z forward.</p>
 </div>
 <h3>Event camera</h3>
 <form id="f-evt" class="fields" onsubmit="return false"></form>
@@ -1786,6 +1826,12 @@ summary { min-height: var(--tap); padding: .65rem 0; cursor: pointer; }
 <ul id="cams-thermal"></ul></div>
 <p id="ph-thermal" class="feed-placeholder">not running</p>
 <p id="note-thermal" class="feed-note"></p>
+</figure>
+<figure class="feed-card" id="card-imu" hidden>
+<figcaption>IMU <span id="st-imu" class="st">&hellip;</span></figcaption>
+<table id="imu-now" hidden><thead><tr><th></th><th class="num">X</th><th class="num">Y</th><th class="num">Z</th></tr></thead><tbody></tbody></table>
+<p id="ph-imu" class="feed-placeholder">not running</p>
+<p id="note-imu" class="feed-note"></p>
 </figure>
 </div>
 </section>
@@ -1915,12 +1961,12 @@ function queueSetting(save){
 }
 function updateControls(){
  const locked=!online||starting||recording||finalizing||!!action;
- const selected=['evt','rgb','thermal'].some(g=>$('sel-'+g).checked);
+ const selected=['evt','rgb','thermal','imu'].some(g=>$('sel-'+g).checked);
  $('btn-start').disabled=locked||!selected;
  $('btn-stop').disabled=!online||!!action||!recording;
  $('btn-start').hidden=recording;$('btn-stop').hidden=!recording;
  $('step').textContent='Select at least one sensor.';$('step').hidden=selected||locked;
- for(const g of ['evt','rgb','thermal'])$('sel-'+g).disabled=locked||savingSelection||$('sel-'+g).dataset.available!=='1';
+ for(const g of ['evt','rgb','thermal','imu'])$('sel-'+g).disabled=locked||savingSelection||$('sel-'+g).dataset.available!=='1';
  for(const f of FIELDS)if(f.k)$('s-'+f.k).disabled=locked;
  for(const g of CAMS)$('reset-'+g).disabled=locked;
 }
@@ -1957,7 +2003,7 @@ $('btn-stop').onclick=()=>changeRecording('stop');
 // o = choices [value, text], u = unit, step, mul = shown value x mul is what is sent, show = when it is offered.
 // An entry with h is a sub-heading.
 const AUTO=s=>s.rgb_exposure==='auto',MAN=s=>s.rgb_exposure==='manual',WB=s=>s.rgb_awb==='manual',ROI=s=>s.evt_roi!=='off';
-const CAMS=['rgb','thermal','evt'];
+const CAMS=['rgb','thermal','imu','evt'];
 const FIELDS=[
  {g:'rgb',h:'What is saved'},
  {g:'rgb',k:'rgb_fps',l:'Images saved per second',t:'num',step:1},
@@ -1989,6 +2035,7 @@ const FIELDS=[
  {g:'thermal',k:'thermal_ports',l:'Mux ports, left to right',t:'txt'},
  {g:'thermal',k:'thermal_format',l:'What is saved',t:'sel',o:[['json','Temperatures (JSON)'],['tif','Color images only (TIFF)']]},
  {g:'thermal',k:'thermal_rotate',l:'Live view rotation',t:'sel',o:[['0','0° (as the sensor sends it)'],['90','90°'],['180','180°'],['270','270°']]},
+ {g:'imu',k:'imu_port',l:'Mux port',t:'sel',o:[...'01234567'].map(p=>[p,p])},
  {g:'evt',h:'Event rate'},
  {g:'evt',k:'evt_erc',l:'Rate cap (million events/s, 0 = none)',t:'num',step:.1,mul:1e6},
  {g:'evt',h:'Biases'},
@@ -2019,7 +2066,7 @@ function saveSettings(q,g){$('msg-'+g).textContent='Saving…';return queueSetti
  const r=await post('/api/settings?'+new URLSearchParams(q));
  $('msg-'+g).textContent=r.ok?'Saved.':'Not saved: '+(r.data.error||'Pi request failed');return r;
  });}
-for(const g of ['evt','rgb','thermal'])$('sel-'+g).onchange=async()=>{
+for(const g of ['evt','rgb','thermal','imu'])$('sel-'+g).onchange=async()=>{
  const selected=$('sel-'+g).checked;
  savingSelection=true;actionError='';updateControls();
  await queueSetting(async()=>{
@@ -2032,7 +2079,7 @@ for(const f of FIELDS)if(f.k)$('s-'+f.k).onchange=e=>{const el=e.target;
 for(const g of CAMS)$('reset-'+g).onclick=()=>saveSettings({reset:g},g);
 for(const g of CAMS)$('f-'+g).onsubmit=e=>{e.preventDefault();document.activeElement.blur();};
 function showSettings(s,spec,lim,has){const key=JSON.stringify([s,spec,lim,has,recording]);if(key===lastSet)return;lastSet=key;   // has: which cameras this Pi has
- for(const g of ['evt','rgb','thermal']){const el=$('sel-'+g);if(!savingSelection)el.checked=s['record_'+g]&&has[g];el.dataset.available=has[g]?'1':'0';}let n=0,skipped=false;
+ for(const g of ['evt','rgb','thermal','imu']){const el=$('sel-'+g);if(!savingSelection)el.checked=s['record_'+g]&&has[g];el.dataset.available=has[g]?'1':'0';}let n=0,skipped=false;
  for(const f of FIELDS){if(!f.k)continue;const el=$('s-'+f.k),w=$('w-'+f.k),sp=Object.assign({},spec[f.k]),on=!f.show||f.show(s);
   if(f.k==='rgb_exposure_ms'&&lim.exposure_ms)[sp.lo,sp.hi]=lim.exposure_ms;      // the camera's own range, once it runs
   if(f.k==='rgb_gain'&&lim.gain)[sp.lo,sp.hi]=lim.gain;
@@ -2062,6 +2109,16 @@ function showThermal(t){const q=t.status||{},cams=q.cameras||[],on=t.mode!=='off
  if(!gone.length)return t.error||'';
  const used=cams.map(c=>c.port),other=(q.ports_with_a_camera||[]).filter(p=>!used.includes(p));
  return 'Thermal: no camera on mux port '+gone.map(c=>c.port).join(', ')+(other.length?' (found one on port '+other.join(', ')+': set "Mux ports" under Camera settings)':': check its cable');}
+function showImu(t){const q=t.status||{},on=t.mode!=='off';
+ $('card-imu').hidden=$('imu-toggle').hidden=$('imu-settings').hidden=!t.available;if(!t.available)return'';
+ $('imu-now').hidden=!on;$('ph-imu').hidden=on;$('ph-imu').textContent=t.error||'not running';
+ const text=t.mode==='finalizing'?'Saving…':recording&&t.want&&t.error?'Recording failed':t.mode==='starting'?'Starting…':t.mode==='recording'?'Recording':on?(recording?'Live, not recorded':'Live'):'Off';
+ stat('st-imu',text,text==='Recording'?'running':text.startsWith('Live')?'live':'');
+ $('imu-now').querySelector('tbody').innerHTML=[['Acceleration (m/s²)','accel',2],['Turning (°/s)','gyro',1],['Compass (µT)','mag',1]].map(([l,k,d])=>
+  '<tr><th scope="row">'+l+'</th>'+[0,1,2].map(i=>'<td class="num">'+(q[k]?q[k][i].toFixed(d):'–')+'</td>').join('')+'</tr>').join('');
+ $('note-imu').textContent=!on?'':(q.hz!=null?q.hz.toFixed(0)+' samples/s':'starting…')+(t.mode==='recording'?' · '+(q.samples??0)+' samples saved':'')+(q.overruns?' · '+q.overruns+' gaps':'');
+ if(!on)return t.want&&recording?t.error:'';
+ return q.state==='no imu'?'IMU: no answer on mux port '+q.port+': check its cable':'';}
 function feedState(id,name,mode,failed=false){
  const text=mode==='finalizing'?'Saving…':failed?'Recording failed':mode==='starting'?'Starting…':stalled(name)?'No new frames':mode==='recording'?'Recording':
   mode==='live'?(recording?'Live, not recorded':'Live'):'Off';
@@ -2077,11 +2134,12 @@ function poll(fresh=false){
 async function readStatus(version){
  const reply=await request('/api/status'),s=reply.data;
  if(version!==pollVersion)return;
- if(!reply.ok||!s?.settings||!s.rgb||!s.thermal){
+ if(!reply.ok||!s?.settings||!s.rgb||!s.thermal||!s.imu){
   online=false;updateControls();pill('p-state','No connection · retrying…','warn');
   for(const [id,name] of [['evt','event'],['rgb','rgb'],['thermal','thermal']]){
    stat('st-'+id,'Disconnected','');setView(name,false);
   }
+  stat('st-imu','Disconnected','');
   $('rec-time').textContent='';return;
  }
  const reconnect=!online;online=true;if(reconnect)loadRecs();
@@ -2097,7 +2155,7 @@ async function readStatus(version){
  starting=s.mode==='starting';
  recording=s.mode==='recording';finalizing=s.mode==='finalizing';if(changed)loadRecs();
  const r=s.rgb,e=s.evt||{},q=r.status||{},eventOn=s.evt_mode!=='off';
- const modes=[s.evt_mode,r.mode,s.thermal.mode];
+ const modes=[s.evt_mode,r.mode,s.thermal.mode,s.imu.mode];
  const phase=action==='start'?(settingCount?'Saving settings…':'Starting…'):action==='stop'||finalizing?'Saving…':
   starting||(recording&&!modes.includes('recording')&&modes.includes('starting'))?'Starting…':
   recording&&!modes.includes('recording')&&Object.keys(s.sensor_errors||{}).length?'Recording failed':recording?'Recording':'Ready';
@@ -2110,7 +2168,7 @@ async function readStatus(version){
  pill('p-disk',s.sys.disk_free_gb==null?'Storage: unknown':'Storage: '+s.sys.disk_free_gb+' GB free',lowDisk?'warn':'');
  const previews=previewRates();
  pill('p-previews',previews?'Preview rates: '+previews+' · '+Math.round(LIVE.delay*1000)+' ms buffer':'');
- const capture=[['Event',e,s.evt_mode],['RGB',q,r.mode],['Thermal',s.thermal.status,s.thermal.mode]]
+ const capture=[['Event',e,s.evt_mode],['RGB',q,r.mode],['Thermal',s.thermal.status,s.thermal.mode],['IMU',s.imu.status,s.imu.mode]]
   .filter(([,status,mode])=>status&&mode==='recording'&&status.mb_written!=null)
   .map(([name,status])=>name+' '+status.mb_written.toFixed(1)+' MB'+(status.mb_per_s!=null?' at '+status.mb_per_s.toFixed(1)+' MB/s':''));
  pill('p-capture',capture.length?'Written: '+capture.join(' · '):'');
@@ -2119,7 +2177,7 @@ async function readStatus(version){
  $('rec-time').textContent=recording?fmtS(s.elapsed_s):'';
  const annotationError=recording&&q.annotations?.error;
  const errs=[actionError,s.error,s.setup_error,s.evt_error,s.view_error,...Object.values(s.sensor_errors||{}),
-  r.available&&(r.mode!=='off'||(recording&&r.want))?r.error:'',showThermal(s.thermal),
+  r.available&&(r.mode!=='off'||(recording&&r.want))?r.error:'',showThermal(s.thermal),showImu(s.imu),
   annotationError?'Could not save annotated RGB frames: '+annotationError:'',
   p.flags.some(f=>f.includes('now'))?'Power: '+p.flags.filter(f=>f.includes('now')).join(', '):'',
   lowDisk?'Low storage: '+s.sys.disk_free_gb+' GB free.':'',
@@ -2141,7 +2199,7 @@ async function readStatus(version){
    $('note-rgb').textContent=on?[detail,q.detect?(q.detect.on?'Detection on':'Detection unavailable'):''].filter(Boolean).join(' · '):'';
    $('ph-rgb').textContent=r.error||'not running';}else setView('rgb',false);
  LIVE.showDet=!!s.settings.rgb_detect_show;
- showSettings(s.settings,s.spec,q.limits||{},{rgb:r.available,thermal:s.thermal.available,evt:s.evt_available});
+ showSettings(s.settings,s.spec,q.limits||{},{rgb:r.available,thermal:s.thermal.available,imu:s.imu.available,evt:s.evt_available});
  updateControls();$('limits-from').textContent=s.limits_from;$('erc').textContent=s.erc>0?(s.erc/1e6)+' million':'an unlimited number of';}
 const streamNames={evt:'Event camera',rgb:'RGB camera',thermal:'Thermal cameras',sync:'Time alignment',imu:'IMU'};
 const sessionNodes=new Map();
@@ -2272,7 +2330,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     event_mode = "recording" if recording_ready("evt", event, directory) else "starting"
             rgb_mode, rgb_error, rgb_status, rgb_failure = RGBREC.snapshot(group)
             thermal_mode, thermal_error, thermal_status, thermal_failure = THERMREC.snapshot(group)
-            for sensor, failure in (("rgb", rgb_failure), ("thermal", thermal_failure)):
+            imu_mode, imu_error, imu_status, imu_failure = IMUREC.snapshot(group)
+            for sensor, failure in (("rgb", rgb_failure), ("thermal", thermal_failure), ("imu", imu_failure)):
                 if failure:
                     errors[sensor] = failure
             power, system = device_readings()
@@ -2289,7 +2348,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                     "rgb": {"available": RGBREC.available(), "want": CFG["record_rgb"], "mode": rgb_mode,
                                             "error": rgb_error, "status": rgb_status},
                                     "thermal": {"available": THERMREC.available(), "want": CFG["record_thermal"],
-                                                "mode": thermal_mode, "error": thermal_error, "status": thermal_status}})
+                                                "mode": thermal_mode, "error": thermal_error, "status": thermal_status},
+                                    "imu": {"available": IMUREC.available(), "want": CFG["record_imu"],
+                                            "mode": imu_mode, "error": imu_error, "status": imu_status}})
         if self.path == "/api/recordings":
             return self._send(200, recordings())
         m = re.fullmatch(r"/logos/([a-z0-9-]+)\.(png|webp)", self.path)
@@ -2313,7 +2374,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not g.is_dir():
                 return self._send(404, {"error": "no such recording"})
             out = {"run.json": read_json(g / "run.json")}
-            for sensor in ("evt", "rgb", "thermal"):
+            for sensor in ("evt", "rgb", "thermal", "imu"):
                 d = pisync.sensor_dir(g, sensor)
                 if d is not None:
                     out["%s/run.json" % d.name] = read_json(d / "run.json")
@@ -2376,6 +2437,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     RGBREC.start_live(restart=True)
                 if "thermal" in restart:
                     THERMREC.start_live(restart=True)
+                if "imu" in restart:
+                    IMUREC.start_live(restart=True)
             finally:
                 REC.control.release()
             return self._send(200, CFG.get())
@@ -2513,7 +2576,8 @@ def shutdown_recorders():
     deadline = time.monotonic() + SHUTDOWN_SECONDS
     workers = [threading.Thread(target=cleanup, args=(target,), daemon=True) for target in (
         finish, REC.stop_live_for_shutdown,
-        lambda: RGBREC.stop_all(live_only=True), lambda: THERMREC.stop_all(live_only=True))]
+        lambda: RGBREC.stop_all(live_only=True), lambda: THERMREC.stop_all(live_only=True),
+        lambda: IMUREC.stop_all(live_only=True))]
     for worker in workers:
         worker.start()
     for worker in workers:
@@ -2551,7 +2615,8 @@ def main():
         REC.start_live()
         RGBREC.start_live()
         THERMREC.start_live()
-        for target in (VIEW.run, RGBVIEW.run, THERMALVIEW.run, REC.watch, RGBREC.watch, THERMREC.watch):
+        IMUREC.start_live()
+        for target in (VIEW.run, RGBVIEW.run, THERMALVIEW.run, REC.watch, RGBREC.watch, THERMREC.watch, IMUREC.watch):
             threading.Thread(target=target, daemon=True).start()
         print("DalilSENSE dashboard at %s:%d (data in %s)" % (BIND, PORT, DATA), flush=True)
         while not CLOSING.is_set():
