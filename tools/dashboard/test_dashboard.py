@@ -550,6 +550,25 @@ class RecordingLifecycle(unittest.TestCase):
         self.assertEqual(self.request(f"/download/{group}.tar")[0], 200)
         self.assertEqual(payload.read_bytes(), b"captured pending flush")
 
+    def test_flush_failure_is_not_published_as_a_completed_recording(self):
+        d = self.d
+        group = self.start()
+        gdir = d.DATA / group
+
+        def fail_flush(path):
+            self.assertEqual(path, gdir)
+            self.assertEqual(self.run_metadata(group)["sync_state"], "finalizing")
+            self.assertTrue((gdir / f"sync-{group}" / "sync.csv").is_file())
+            self.assertEqual(self.request(f"/download/{group}.tar")[0], 409)
+            raise OSError("injected storage writeback failure")
+
+        with patch.object(d, "flush_recording", side_effect=fail_flush):
+            code, body = self.request("/api/stop", post=True)
+        self.assertEqual(code, 500)
+        self.assertIn("injected storage writeback failure", json.loads(body)["error"])
+        self.assertEqual(self.run_metadata(group)["sync_state"], "finalizing")
+        self.assertIn("injected storage writeback failure", self.request("/api/recordings")[1].decode())
+
     def test_shutdown_during_recording_finalizes_and_stops_pipelines(self):
         d = self.d
         handlers, session = {}, {}

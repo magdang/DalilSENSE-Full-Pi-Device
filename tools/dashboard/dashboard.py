@@ -375,11 +375,46 @@ def evtget_can():
     return "--view" in r.stdout + r.stderr, "--roi" in r.stdout + r.stderr
 
 
-def write_json(path, data):
+def fsync_path(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def flush_recording(gdir):
+    """Finish data and index writeback before publishing a completed recording."""
+    if sys.platform.startswith("linux"):
+        syncfs = ctypes.CDLL(None, use_errno=True).syncfs
+        fd = os.open(gdir, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            if syncfs(fd) != 0:
+                error = ctypes.get_errno()
+                raise OSError(error, os.strerror(error), str(gdir))
+        finally:
+            os.close(fd)
+        return
+
+    # The simulator also runs on macOS, which has no syncfs.
+    for path in gdir.iterdir():
+        if not path.is_symlink():
+            if path.is_dir():
+                flush_recording(path)
+            elif path.is_file():
+                fsync_path(path)
+    fsync_path(gdir)
+
+
+def write_json(path, data, *, durable=False):
     tmp = path.with_suffix(path.suffix + ".tmp")
     try:
         tmp.write_text(json.dumps(data, indent=2))
+        if durable:
+            fsync_path(tmp)
         tmp.replace(path)
+        if durable:
+            fsync_path(path.parent)
     finally:
         with contextlib.suppress(OSError):
             tmp.unlink(missing_ok=True)
@@ -391,11 +426,14 @@ def write_sync(gdir):
         info = pisync.write_sync(gdir, SYNC_MAX_GAP_MS)
     except Exception as e:                               # never let a sync problem touch the recording
         info = {"written": False, "note": "sync failed: %s" % e, "error": str(e)}
+    flush_recording(gdir)
+    if not sys.platform.startswith("linux"):
+        fsync_path(gdir.parent)
     with RUN_JSON:
         run = json.loads((gdir / "run.json").read_text())
         run["sync_state"] = "complete" if info.get("written") else "raw-only"
         run["sync"] = info
-        write_json(gdir / "run.json", run)
+        write_json(gdir / "run.json", run, durable=True)
     return info
 
 
