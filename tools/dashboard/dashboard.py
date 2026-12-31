@@ -547,8 +547,7 @@ class Recorder:
         self.run = None
         self.finalize_errors = {}
         self.unreaped = {}       # keep files gated if waiting for a writer fails
-        self.finished = threading.Event()
-        self.finished.set()
+        self.finished = None
 
     def _spawn(self, args, log_path=None):
         if not EVT_DEV.get("path"):
@@ -767,34 +766,48 @@ class Recorder:
                 raise ValueError("The recording is still starting. Try again in a moment.")
             if expected_group is not None and self.group != expected_group:
                 return None
-            if not wait and self.mode == "finalizing":
-                return self.group
-            if self.mode != "recording":
-                return None
             group = self.group
-            self.mode = "finalizing"
-            self.finished.clear()
-            run = dict(self.run, stop_click_wall_ms=now_wall_ms(), stop_click_mono_ns=time.monotonic_ns(), stop_reason=reason)
-            failures = dict(self.sensor_errors)
-            codes = {"evt": self.event_exit}
-            processes = {}
-            if self.event_recording:
-                processes["evt"], self.proc = self.proc, None
-                self.event_recording = False
-            for side in (RGBREC, THERMREC, IMUREC):
-                proc, code, error = side.take_recording()
-                codes[side.SENSOR] = code
-                if error:
-                    failures[side.SENSOR] = error
-                if proc is not None:
-                    processes[side.SENSOR] = proc
+            if self.mode == "finalizing":
+                if not wait:
+                    return group
+                existing_save = self.finished
+            elif self.mode != "recording":
+                return None
+            else:
+                existing_save = None
+                finished = threading.Event()
+                run = dict(self.run, stop_click_wall_ms=now_wall_ms(), stop_click_mono_ns=time.monotonic_ns(), stop_reason=reason)
+                failures = dict(self.sensor_errors)
+                codes = {"evt": self.event_exit}
+                processes = {}
+                if self.event_recording:
+                    processes["evt"], self.proc = self.proc, None
+                    self.event_recording = False
+                for side in (RGBREC, THERMREC, IMUREC):
+                    proc, code, error = side.take_recording()
+                    codes[side.SENSOR] = code
+                    if error:
+                        failures[side.SENSOR] = error
+                    if proc is not None:
+                        processes[side.SENSOR] = proc
+                self.finished, self.mode = finished, "finalizing"
 
-        args = (group, run, failures, codes, processes)
+        if existing_save is not None:
+            # This event belongs to the original group even if another recording starts.
+            existing_save.wait()
+            with self.lock:
+                error = self.finalize_errors.get(group)
+            if error:
+                raise FinalizationError(group, error)
+            return group
+
+        args = (group, run, failures, codes, processes, finished)
         if not wait:
-            worker = threading.Thread(target=self._finalize_recording, args=args, kwargs={"background": True}, daemon=True)
             try:
+                worker = threading.Thread(target=self._finalize_recording, args=args,
+                                          kwargs={"background": True}, daemon=False)
                 worker.start()
-            except RuntimeError:
+            except Exception:
                 # The request still owns the session if the worker could not start.
                 pass
             else:
@@ -802,7 +815,7 @@ class Recorder:
         self._finalize_recording(*args)
         return group
 
-    def _finalize_recording(self, group, run, failures, codes, processes, *, background=False):
+    def _finalize_recording(self, group, run, failures, codes, processes, finished, *, background=False):
         gdir = DATA / group
         logs = {"evt": "evtget.log", "rgb": RGBREC.LOG, "thermal": THERMREC.LOG, "imu": IMUREC.LOG}
         statuses = {"evt": STATUS, "rgb": RGBREC.STATUS, "thermal": THERMREC.STATUS, "imu": IMUREC.STATUS}
@@ -856,7 +869,8 @@ class Recorder:
                 self.sensor_errors, self.error = failures, error
                 self.event_exit, self.run = None, None
                 self.mode, self.group, self.started_mono = ("live" if self.proc else "off"), None, None
-                self.finished.set()
+                self.finished = None
+                finished.set()
         if error:
             if background:
                 print(error, file=sys.stderr, flush=True)
@@ -2771,14 +2785,14 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 def shutdown_recorders():
     def finish():
-        # A Start already in progress owns any writers it has started until it publishes the session.
+        # Start checks CLOSING while holding this same lock before publishing "starting".
+        # If it was already in progress, wait until it hands responsibility to Stop.
         with REC.lock:
             starting = REC.mode == "starting"
         if starting:
             with REC.control:
                 pass
         REC.stop_recording(reason="dashboard stopped")
-        REC.finished.wait()
 
     def cleanup(target):
         try:
@@ -2786,6 +2800,7 @@ def shutdown_recorders():
         except (OSError, subprocess.SubprocessError) as e:
             print(e, file=sys.stderr, flush=True)
 
+    cleanup(finish)
     deadline = time.monotonic() + SHUTDOWN_SECONDS
     workers = [threading.Thread(target=cleanup, args=(target,), daemon=True) for target in (
         REC.stop_live_for_shutdown,
@@ -2793,7 +2808,6 @@ def shutdown_recorders():
         lambda: IMUREC.stop_all(live_only=True))]
     for worker in workers:
         worker.start()
-    cleanup(finish)
     for worker in workers:
         worker.join(max(0, deadline - time.monotonic()))
     if any(worker.is_alive() for worker in workers):
@@ -2803,8 +2817,13 @@ def shutdown_recorders():
 
 def main():
     DATA.mkdir(parents=True, exist_ok=True)
+    shutdown_requested = False
+
     def request_shutdown(*_):
-        CLOSING.set()
+        nonlocal shutdown_requested
+        if not shutdown_requested:
+            shutdown_requested = True
+            CLOSING.set()
 
     signal.signal(signal.SIGTERM, request_shutdown)
     signal.signal(signal.SIGINT, request_shutdown)
@@ -2836,7 +2855,7 @@ def main():
         while not CLOSING.is_set():
             server.handle_request()
     finally:
-        CLOSING.set()
+        request_shutdown()
         server.server_close()
         shutdown_recorders()
 

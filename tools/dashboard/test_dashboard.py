@@ -485,7 +485,9 @@ class RecordingLifecycle(unittest.TestCase):
         group = self.start(imu=True)
         event = d.REC.proc
         procs = (event, d.RGBREC.proc, d.THERMREC.proc, d.IMUREC.proc)
-        waiting, release, shutdown_waiting = threading.Event(), threading.Event(), threading.Event()
+        waiting, release = threading.Event(), threading.Event()
+        shutdown_waiting, stop_waiting = threading.Event(), threading.Event()
+        stop_result = []
         payload = d.DATA / group / ("evt-" + group) / "events.raw"
         payload.write_bytes(b"captured")
 
@@ -500,21 +502,25 @@ class RecordingLifecycle(unittest.TestCase):
             return event.returncode
 
         def wait_for_finalization():
-            shutdown_waiting.set()
+            waiting_thread = shutdown_waiting if threading.current_thread() is shutdown else stop_waiting
+            waiting_thread.set()
             return finished_wait()
 
         event.send_signal.side_effect = None
         event.wait.side_effect = flush
-        finished_wait = d.REC.finished.wait
         shutdown = threading.Thread(target=d.shutdown_recorders, daemon=True)
+        stop = threading.Thread(target=lambda: stop_result.append(self.request("/api/stop", post=True)), daemon=True)
+        finished_wait = None
         clock = Mock(wraps=d.time)
         clock.monotonic.return_value = d.time.monotonic()
-        with patch.object(d, "time", clock), patch.object(d, "SHUTDOWN_SECONDS", 0), \
-                patch.object(d.REC.finished, "wait", side_effect=wait_for_finalization) as shutdown_wait:
+        with patch.object(d, "time", clock), patch.object(d, "SHUTDOWN_SECONDS", 0):
             try:
                 code, body = self.request("/api/stop?wait=0", post=True)
                 self.assertEqual((code, json.loads(body)["group"]), (202, group))
                 self.assertTrue(waiting.wait(3))
+                finished = d.REC.finished
+                finished_wait = finished.wait
+                self.enterContext(patch.object(finished, "wait", side_effect=wait_for_finalization))
                 for proc in procs:
                     proc.send_signal.assert_called_once_with(signal.SIGINT)
                 event.wait.assert_called_once_with()
@@ -528,19 +534,26 @@ class RecordingLifecycle(unittest.TestCase):
                 self.assertEqual(self.request(f"/download/{group}.tar")[0], 409)
                 self.assertEqual(self.request("/download/latest.tar")[0], 404)
 
+                stop.start()
+                self.assertTrue(stop_waiting.wait(3))
+                self.assertTrue(stop.is_alive())
                 d.CLOSING.set()
                 shutdown.start()
                 self.assertTrue(shutdown_waiting.wait(3))
                 self.assertTrue(shutdown.is_alive())
-                self.assertFalse(d.REC.finished.is_set())
+                self.assertFalse(finished.is_set())
             finally:
                 release.set()
-                self.assertTrue(finished_wait(3))
-                if shutdown.ident is not None:
-                    shutdown.join(3)
+                if finished_wait is not None:
+                    self.assertTrue(finished_wait(3))
+                for thread in (stop, shutdown):
+                    if thread.ident is not None:
+                        thread.join(3)
 
+        self.assertFalse(stop.is_alive())
         self.assertFalse(shutdown.is_alive())
-        shutdown_wait.assert_called_once_with()
+        code, body = stop_result[0]
+        self.assertEqual((code, json.loads(body)["group"]), (200, group))
         for proc in procs:
             proc.send_signal.assert_called_once_with(signal.SIGINT)
             proc.wait.assert_called_once_with()
@@ -554,17 +567,40 @@ class RecordingLifecycle(unittest.TestCase):
         d = self.d
         group = self.start()
         gdir = d.DATA / group
+        flushing, release, waiting = threading.Event(), threading.Event(), threading.Event()
+        stop_result = []
 
         def fail_flush(path):
             self.assertEqual(path, gdir)
             self.assertEqual(self.run_metadata(group)["sync_state"], "finalizing")
             self.assertTrue((gdir / f"sync-{group}" / "sync.csv").is_file())
             self.assertEqual(self.request(f"/download/{group}.tar")[0], 409)
+            flushing.set()
+            release.wait(3)
             raise OSError("injected storage writeback failure")
 
+        def wait_for_finalization():
+            waiting.set()
+            return finished_wait()
+
         with patch.object(d, "flush_recording", side_effect=fail_flush):
-            code, body = self.request("/api/stop", post=True)
+            stop = threading.Thread(target=lambda: stop_result.append(self.request("/api/stop", post=True)), daemon=True)
+            try:
+                self.assertEqual(self.request("/api/stop?wait=0", post=True)[0], 202)
+                self.assertTrue(flushing.wait(3))
+                finished = d.REC.finished
+                finished_wait = finished.wait
+                with patch.object(finished, "wait", side_effect=wait_for_finalization):
+                    stop.start()
+                    self.assertTrue(waiting.wait(3))
+            finally:
+                release.set()
+                if stop.ident is not None:
+                    stop.join(3)
+        self.assertFalse(stop.is_alive())
+        code, body = stop_result[0]
         self.assertEqual(code, 500)
+        self.assertEqual(group, json.loads(body)["group"])
         self.assertIn("injected storage writeback failure", json.loads(body)["error"])
         self.assertEqual(self.run_metadata(group)["sync_state"], "finalizing")
         self.assertIn("injected storage writeback failure", self.request("/api/recordings")[1].decode())
@@ -577,6 +613,14 @@ class RecordingLifecycle(unittest.TestCase):
         def shutdown_during_request():
             session["group"] = self.start(imu=True)
             session["procs"] = [rec.proc for rec in (d.REC, d.RGBREC, d.THERMREC, d.IMUREC)]
+            event = session["procs"][0]
+
+            def wait_during_shutdown():
+                handlers[signal.SIGINT](signal.SIGINT, None)
+                handlers[signal.SIGTERM](signal.SIGTERM, None)
+                return event.returncode
+
+            event.wait.side_effect = wait_during_shutdown
             handlers[signal.SIGTERM](signal.SIGTERM, None)
 
         server.handle_request.side_effect = shutdown_during_request
