@@ -58,7 +58,7 @@ On the bench, check single-sensor and combined recordings, service restart and s
 ## Not done yet
 
 - Thermal cameras: first check on the Pi ([steps](../tools/mlxget/README.md)); the head was printed once, its new version (middle window, mux, IMU) not yet.
-- The IMU (Adafruit 9-DOF) has a place in the head, but the Pi does not record it yet.
+- The IMU (Adafruit 9-DOF) is found on the Pi, but its recording has only been tested with simulated samples. It is not in `sync.csv`: match it by `mono_ns`.
 - The 10-minute walking test on the power bank.
 - The flash test for the time offset between RGB and events, and the calibration between the two cameras.
 - The converter from events to JSON/HDF5.

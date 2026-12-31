@@ -8,7 +8,7 @@ import re
 import tarfile
 
 
-EXIT_KEYS = {"evt": "evtget_exit_code", "rgb": "rgbget_exit_code", "thermal": "mlxget_exit_code"}
+EXIT_KEYS = {"evt": "evtget_exit_code", "rgb": "rgbget_exit_code", "thermal": "mlxget_exit_code", "imu": "imuget_exit_code"}
 
 
 def require(condition, message):
@@ -78,6 +78,10 @@ def verify(archive, expected):
             require(run["sync_state"] == "complete", "an RGB recording must have completed sync")
             anchors = [row["anchor_files"] for row in rows(f"sync-{group}/sync.csv", {"anchor_files"})]
             require(len(anchors) == len(frames) and set(anchors) == frames, "sync must reference every clean RGB frame once")
+
+    if "imu" in sensors:
+        for name in ("accel.csv", "gyro.csv"):
+            require(any(True for _ in rows(f"imu-{group}/{name}", {"mono_ns", "x", "y", "z"})), f"imu: no samples in {name}")
 
     if "rgb" not in sensors:
         require(run["sync_state"] == "raw-only" and f"{group}/sync-{group}/sync.csv" not in files,

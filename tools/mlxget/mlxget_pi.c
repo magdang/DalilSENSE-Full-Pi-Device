@@ -33,7 +33,7 @@
 #define RATE_4HZ 0x03
 #define EMISSIVITY 0.95f
 #define SETTLE 3                    /* readings of each half of the sensor before its image is used, see update() */
-#define TRANSFER_BUDGET_NS 100000000LL
+#define TRANSFER_BUDGET_NS 400000000LL   /* a camera's 1.6 kB calibration takes 150 ms at 100 kHz, 40 ms at 400 kHz */
 #define READY_TIMEOUT_NS 600000000LL /* a half image is due every 250 ms */
 #define PLAUSIBLE_MIN (-50.0f)      /* the limits of the Jetson's --probe */
 #define PLAUSIBLE_MAX 500.0f

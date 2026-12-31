@@ -17,6 +17,7 @@ export DALIL_RGB_PREVIEW="$state/rgb.jpg" DALIL_RGB_STATUS="$state/rgb.json"
 export DALIL_DETECT_DIR="$state/no-hardware-models"
 export DALIL_THERMAL=1 DALIL_MLXGET="$here/../mlxget/mlxget_sim"
 export DALIL_THERMAL_VIEW="$state/thermal.bin" DALIL_THERMAL_STATUS="$state/thermal.json"
+export DALIL_IMU_ARGS="--fake" DALIL_IMU_STATUS="$state/imu.json"
 export DALIL_THERMAL_PORTS=2,5,4 SIM_PORTS=2,5,4
 
 printf 'Simulated DalilSENSE dashboard: http://127.0.0.1:%s/\nRecordings: %s\n' "$DALIL_PORT" "$DALIL_DATA"
