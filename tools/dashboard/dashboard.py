@@ -40,7 +40,8 @@ What it does
     A change is kept on the Pi (~/.config/dalil/dashboard.json), restarts that camera's live view so it
     shows at once, and is written into every recording: <group>/run.json ("settings"), the event
     recorder's run.json (the values read back from the camera) and the RGB recorder's run.json.
-  * The recordings list groups streams by session; Details shows the files and settings for a run.
+  * The recordings list groups streams by session; Details shows the files and settings for a run. Preview shows small
+    pictures of all cameras with a slider (preview.py), so a recording can be looked through without downloading it.
 
 Only Python's standard library + numpy + Pillow. Settings can be changed with
 environment variables (DALIL_PORT, DALIL_DATA, DALIL_EVTGET; DALIL_RGB=0, DALIL_THERMAL=0 or DALIL_IMU=0
@@ -128,6 +129,7 @@ SETTINGS = Path(os.environ.get("DALIL_SETTINGS", HOME / ".config" / "dalil" / "d
 LOGOS = HERE / "logos"                                   # ImpactLab and CMU-Q logos for the page (served, so it works offline)
 
 import pisync     # noqa: E402  (sync.csv after each recording)
+import preview    # noqa: E402  (small pictures of a finished recording)
 
 
 def now_wall_ms():
@@ -1449,6 +1451,38 @@ def groups():
     return sorted(valid, key=lambda g: (recording_order(g), g.name), reverse=True)
 
 
+PREVIEWS, PREVIEW_LOCK, PREVIEW_OPEN = preview.Cache(), threading.Lock(), {}
+
+
+def preview_of(group, what):
+    """What the page's preview needs of a finished recording: "info" (JSON), "cover" or "<sensor>-<sheet>" (JPEG).
+    One is made at a time, and none during a recording: the cameras come first."""
+    look = {"evt_rotate": int(CFG["evt_view_rotate"]), "evt_mirror": bool(CFG["evt_view_mirror"]),
+            "thermal_rotate": int(CFG["thermal_rotate"])}
+    key = (group, what, *look.values())
+    data = PREVIEWS.get(key)
+    if data is not None:
+        return data
+    with PREVIEW_LOCK:
+        data = PREVIEWS.get(key)                       # made while this request waited
+        if data is not None:
+            return data
+        with REC.lock:
+            if REC.mode in ("starting", "recording", "finalizing") or REC.busy(group):
+                raise BlockingIOError("Previews are paused while recording.")
+        gdir = DATA / group
+        if what == "cover":
+            data = preview.cover(gdir, look)
+        else:
+            if PREVIEW_OPEN.get("key") != (group, look):    # the newest one stays open: its lists of times are read once
+                PREVIEW_OPEN.clear()
+                PREVIEW_OPEN.update(recording=preview.Recording(gdir, look), key=(group, look))
+            rec = PREVIEW_OPEN["recording"]
+            data = json.dumps(rec.describe()).encode() if what == "info" else rec.sheet(*what.split("-"))
+        PREVIEWS.put(key, data)
+        return data
+
+
 def recording_order(group):
     order = read_json(group / "run.json").get("recording_order")
     return order if type(order) is int else 0
@@ -1694,6 +1728,23 @@ summary { min-height: var(--tap); padding: .65rem 0; cursor: pointer; }
  display: inline-flex; align-items: center; min-height: var(--tap); padding: .35rem .7rem;
  border: 1px solid var(--green); border-radius: 4px; text-decoration: none; font-weight: 600;
 }
+.session-head { display: flex; align-items: center; gap: .75rem; }
+.session-head > div { min-width: 0; }
+.cover { flex: none; width: 6rem; min-height: 0; padding: 0; border: 0; background: #ede9e1; overflow: hidden; }
+.cover img { width: 6rem; height: 4.5rem; object-fit: cover; }
+.session-action { display: flex; flex-wrap: wrap; gap: .5rem; }
+.session-action button { border-color: var(--green); color: var(--green); font-weight: 600; }
+.player { margin: .75rem 0 .5rem; }
+.player-views { display: flex; flex-wrap: wrap; gap: .5rem; align-items: flex-start; }
+.player-views canvas { height: auto; background: #ede9e1; }
+.player-views canvas[data-sensor=rgb] { width: 100%; }
+.player-views canvas[data-sensor=evt] { flex: 1 1 0; width: 40%; min-width: 0; }
+.player-views canvas[data-sensor=thermal] { flex: 1.6 1 0; width: 55%; min-width: 0; }
+.player input[type=range] { display: block; width: 100%; height: var(--tap); margin: 0; accent-color: var(--green); touch-action: pan-y; }
+.player-move { width: 100%; height: 2.5rem; margin-top: .5rem; }
+.player-row { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; }
+.player-play { min-width: 5.5rem; }
+.player-time { margin-left: auto; font-variant-numeric: tabular-nums; }
 .session-details { color: var(--muted); font-size: .9375rem; }
 .stream-list { padding-left: .75rem; border-left: 2px solid var(--rule); }
 .stream-row { padding: .4rem 0; }
@@ -1724,6 +1775,10 @@ summary { min-height: var(--tap); padding: .65rem 0; cursor: pointer; }
  .feeds { grid-template-columns: minmax(0, 3fr) minmax(0, 4fr); gap: 1.5rem; }
  #card-thermal, #card-imu { grid-column: 1/-1; }
  #imu-now { max-width: 46rem; }
+ .player { max-width: 46rem; }
+ .player-views canvas[data-sensor=rgb] { flex: 1.9 1 0; width: 50%; min-width: 0; }
+ .player-views canvas[data-sensor=evt] { flex: 1.42 1 0; width: 35%; }
+ .player-views canvas[data-sensor=thermal] { flex: none; width: 22rem; }
  .feeds:has(#card-rgb[hidden]) #card-thermal { grid-column: auto; }
 }
 @media (min-width: 64rem) {
@@ -2224,14 +2279,22 @@ function updateSession(group,rows){
   const node=document.createElement('article');
   node.className='session';
   node.dataset.group=group;
-  node.innerHTML='<div class="session-main"><div><h3 class="session-title"></h3><div class="session-meta"></div></div>'+
-   '<div class="session-action"></div></div><details class="session-details"><summary>Details</summary>'+
+  node.innerHTML='<div class="session-main"><div class="session-head"><button type="button" class="cover preview" tabindex="-1" aria-hidden="true" hidden><img alt=""></button>'+
+   '<div><h3 class="session-title"></h3><div class="session-meta"></div></div></div>'+
+   '<div class="session-action"></div></div><div class="player" hidden></div><details class="session-details"><summary>Details</summary>'+
    '<div class="stream-list"></div><div class="session-links"><a target="_blank" rel="noopener">Run settings</a>'+
    '<button type="button" class="rename">Rename</button></div></details>';
   entry={node,title:node.querySelector('.session-title'),meta:node.querySelector('.session-meta'),
    action:node.querySelector('.session-action'),streams:node.querySelector('.stream-list'),rename:node.querySelector('.rename')};
   node.querySelector('.session-links a').href='/api/run/'+encodeURIComponent(group);
+  entry.cover=node.querySelector('.cover');
+  const image=entry.cover.querySelector('img');
+  image.onload=()=>{entry.cover.hidden=false;};
+  image.onerror=()=>{entry.coverAt=Date.now();};
   sessionNodes.set(group,entry);
+ }
+ if(!active&&!recording&&!starting&&!finalizing&&entry.cover.hidden&&Date.now()-(entry.coverAt||0)>60000){
+  entry.coverAt=Date.now();entry.wantCover=true;covers.observe(entry.node);
  }
  const signature=JSON.stringify(rows);
  if(entry.signature===signature)return entry.node;
@@ -2243,13 +2306,101 @@ function updateSession(group,rows){
  entry.meta.innerHTML='<span>'+esc(duration?date+' · '+duration:date)+'</span>'+
   stateTag(active?first.session_state:warning?warning.state:'done');
  if(entry.active!==active){
-  entry.action.innerHTML=active?'':'<a href="/download/'+encodeURIComponent(group)+'.tar">Download</a>';
+  if(player?.group===group)closePlayer();
+  entry.action.innerHTML=active?'':'<button type="button" class="preview" aria-expanded="false">Preview</button><a href="/download/'+encodeURIComponent(group)+'.tar">Download</a>';
   entry.active=active;
  }
  entry.streams.innerHTML=(first.session_note?'<p class="muted">'+esc(first.session_note)+'</p>':'')+streamDetails(rows);
  entry.rename.dataset.label=first.label||'';
  entry.rename.hidden=active;
  return entry.node;
+}
+const covers=new IntersectionObserver(seen=>{         // a cover is only fetched when its recording is near the screen
+ for(const s of seen)if(s.isIntersecting){covers.unobserve(s.target);const e=sessionNodes.get(s.target.dataset.group);
+  if(e&&e.wantCover){e.wantCover=false;e.cover.querySelector('img').src='/preview/'+e.node.dataset.group+'/cover?t='+Date.now().toString(36);}}
+},{rootMargin:'300px'});
+let player=null;                                      // one preview is open at a time
+function closePlayer(){
+ if(!player)return;
+ clearInterval(player.timer);clearTimeout(player.wait);player.closed=true;
+ for(const im of player.sheets.values())im.onload=im.onerror=null;
+ player.box.hidden=true;player.box.innerHTML='';
+ player.button?.setAttribute('aria-expanded','false');if(player.button)player.button.textContent='Preview';
+ player=null;
+}
+async function openPlayer(node){
+ const group=node.dataset.group,box=node.querySelector('.player'),button=node.querySelector('.session-action .preview');
+ const same=player&&player.group===group;closePlayer();if(same)return;
+ const p=player={group,box,button,sheets:new Map(),i:0,timer:null,version:Date.now().toString(36)};
+ button?.setAttribute('aria-expanded','true');if(button)button.textContent='Close';
+ box.hidden=false;box.innerHTML='<p class="muted" role="status">Loading preview…</p>';
+ const r=await request('/preview/'+group+'/info','GET',30000);
+ if(p.closed)return;
+ if(!r.ok){box.firstChild.textContent=r.data?.error||'No connection. Close and try again.';return;}
+ const d=p.info=r.data,names={rgb:'RGB',evt:'Events',thermal:'Thermal, left to right'};
+ box.innerHTML='<div class="player-views">'+Object.entries(d.sensors).map(([s,[w,h]])=>
+   '<canvas data-sensor="'+s+'" width="'+w+'" height="'+h+'" role="img" aria-label="'+names[s]+'"></canvas>').join('')+'</div>'+
+  (d.movement.length?'<canvas class="player-move" role="img" aria-label="Movement of the device during the recording"></canvas>':'')+
+  '<input type="range" min="0" max="'+(d.count-1)+'" value="0" step="1" aria-label="Position in the recording">'+
+  '<div class="player-row"><button type="button" class="player-play">Play</button>'+
+  '<button type="button" class="player-step" data-by="-1" aria-label="Back one picture">‹</button>'+
+  '<button type="button" class="player-step" data-by="1" aria-label="Forward one picture">›</button>'+
+  '<span class="player-time"></span></div>';
+ p.slider=box.querySelector('input');p.time=box.querySelector('.player-time');p.play=box.querySelector('.player-play');
+ p.views=[...box.querySelectorAll('canvas[data-sensor]')];
+ p.slider.oninput=()=>{pausePlayer(p);showAt(p,+p.slider.value);};
+ p.play.onclick=()=>p.timer?pausePlayer(p):startPlayer(p);
+ for(const b of box.querySelectorAll('.player-step'))b.onclick=()=>{pausePlayer(p);showAt(p,p.i+ +b.dataset.by);};
+ loadSheets(p,'all');showAt(p,0);
+}
+function pausePlayer(p){clearInterval(p.timer);p.timer=null;p.play.textContent='Play';}
+function startPlayer(p){
+ if(p.i>=p.info.count-1)showAt(p,0);
+ p.play.textContent='Pause';
+ p.timer=setInterval(()=>{                            // waits for a sheet that is still loading
+  const k=String(Math.floor((p.i+1)/p.info.per_sheet));
+  if(p.i>=p.info.count-1)return pausePlayer(p);
+  if(p.views.every(c=>sheetState(p,c.dataset.sensor,k)))showAt(p,p.i+1);else loadSheets(p,k);
+ },250);
+}
+const sheetState=(p,sensor,k)=>{const im=p.sheets.get(sensor+'-'+k);return im&&(im.ready||im.failed);};
+function loadSheets(p,k){
+ for(const c of p.views){
+  const key=c.dataset.sensor+'-'+k,old=p.sheets.get(key);
+  if(old){p.sheets.delete(key);p.sheets.set(key,old);continue;}
+  const im=new Image();p.sheets.set(key,im);
+  im.onload=()=>{im.ready=true;if(p===player)drawPreview(p);};
+  im.onerror=()=>{im.failed=true;setTimeout(()=>{if(p.sheets.get(key)===im)p.sheets.delete(key);},3000);};
+  im.src='/preview/'+p.group+'/'+key+'?v='+p.version;
+ }
+ for(const key of p.sheets.keys()){if(p.sheets.size<=p.views.length*5)break;if(!key.endsWith('-all')){p.sheets.get(key).onload=null;p.sheets.delete(key);}}
+}
+function showAt(p,i){
+ const d=p.info;p.i=i=Math.max(0,Math.min(d.count-1,i));
+ p.slider.value=i;const t=s=>Math.floor(s/60)+':'+String(Math.floor(s%60)).padStart(2,'0');
+ p.time.textContent=t(i*d.step)+' / '+t(d.seconds);p.slider.setAttribute('aria-valuetext',p.time.textContent);
+ drawPreview(p);
+ if(d.count<=d.per_sheet)return;                      // the overview already has every picture
+ clearTimeout(p.wait);
+ p.wait=setTimeout(()=>{const k=Math.floor(i/d.per_sheet);loadSheets(p,String(k));
+  if((k+1)*d.per_sheet<d.count)loadSheets(p,String(k+1));},p.timer?0:120);
+}
+function drawPreview(p){
+ const d=p.info,k=Math.floor(p.i/d.per_sheet);
+ for(const c of p.views){
+  const s=c.dataset.sensor,[w,h]=d.sensors[s];let im=p.sheets.get(s+'-'+k),at=p.i%d.per_sheet;
+  if(!im?.ready){                                     // the nearest picture of the overview until the exact one is here
+   im=p.sheets.get(s+'-all');at=0;
+   d.overview.forEach((slot,n)=>{if(Math.abs(slot-p.i)<Math.abs(d.overview[at]-p.i))at=n;});
+  }
+  if(im?.ready)c.getContext('2d').drawImage(im,at%d.columns*w,Math.floor(at/d.columns)*h,w,h,0,0,w,h);
+ }
+ const m=p.box.querySelector('.player-move');if(!m)return;
+ const W=m.width=m.clientWidth*(devicePixelRatio||1),H=m.height=m.clientHeight*(devicePixelRatio||1),g=m.getContext('2d');
+ const top=Math.max(60,...d.movement),x=n=>d.count>1?8+n/(d.count-1)*(W-16):W/2;
+ g.strokeStyle='#1f4a3a';g.lineWidth=2;g.beginPath();
+ d.movement.forEach((v,n)=>g.lineTo(x(n),H-2-v/top*(H-4)));g.stroke();
+ g.fillStyle='#8e2a1f';g.fillRect(x(p.i)-1,0,3,H);
 }
 function loadRecs(){
  if(recordsRequest){recordsAgain=true;return recordsRequest;}
@@ -2269,7 +2420,7 @@ async function readRecordings(){
  }
  $('sessions-empty').textContent='No recordings yet.';$('sessions-empty').hidden=groups.size>0;
  $('dl-latest').hidden=!rows.some(row=>!inProgress(row));
- for(const [group,entry] of sessionNodes)if(!groups.has(group)){entry.node.remove();sessionNodes.delete(group);}
+ for(const [group,entry] of sessionNodes)if(!groups.has(group)){if(player?.group===group)closePlayer();covers.unobserve(entry.node);entry.node.remove();sessionNodes.delete(group);}
  let i=0;
  for(const [group,streams] of groups){
   const node=updateSession(group,streams),current=list.children[i++];
@@ -2277,6 +2428,7 @@ async function readRecordings(){
  }
 }
 $('sessions').addEventListener('click',async e=>{
+ if(e.target.closest('button.preview'))return openPlayer(e.target.closest('.session'));
  const button=e.target.closest('button.rename');if(!button)return;
  const name=prompt('Recording name (up to 40 letters, digits, spaces, dots, hyphens or underscores). Leave blank to clear.',button.dataset.label);
  if(name===null)return;
@@ -2296,7 +2448,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
-    def _send(self, code, body, ctype="application/json"):
+    def _send(self, code, body, ctype="application/json", cache="no-store"):
         if isinstance(body, (dict, list)):
             body = json.dumps(body).encode()
         elif isinstance(body, str):
@@ -2304,7 +2456,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache)
         self.end_headers()
         self.wfile.write(body)
 
@@ -2379,6 +2531,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if d is not None:
                     out["%s/run.json" % d.name] = read_json(d / "run.json")
             return self._send(200, json.dumps(out, indent=2))
+        m = re.fullmatch(r"/preview/(g[0-9T]+Z?)/(info|cover|(?:rgb|evt|thermal)-(?:all|[0-9]{1,3}))(?:\?[a-z0-9=.]*)?", self.path)
+        if m:
+            if not (DATA / m.group(1)).is_dir():
+                return self._send(404, {"error": "no such recording"})
+            try:
+                data = preview_of(*m.groups())
+            except BlockingIOError as e:
+                return self._send(409, {"error": str(e)})
+            except preview.NoPreview as e:
+                return self._send(404, {"error": str(e)})
+            except Exception as e:                          # a damaged recording must not break the page
+                print("Preview of %s failed: %r" % (m.group(1), e), file=sys.stderr)
+                return self._send(500, {"error": "This recording could not be previewed."})
+            if m.group(2) == "info":
+                return self._send(200, data)
+            return self._send(200, data, "image/jpeg", "private, max-age=86400")
         if self.path == "/download/latest.tar":
             done = [g.name for g in groups() if not REC.busy(g.name)]
             return self._download(done[0]) if done else self._send(404, {"error": "no recordings yet"})
