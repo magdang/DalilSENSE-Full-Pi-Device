@@ -78,6 +78,8 @@ COCO = ("person,bicycle,car,motorcycle,airplane,bus,train,truck,boat,traffic lig
         "scissors,teddy bear,hair drier,toothbrush").split(",")
 AWB_MODES = ("auto", "incandescent", "tungsten", "fluorescent", "indoor", "daylight", "cloudy", "manual")
 FRAME_FIELDS = ("ExposureTime", "AnalogueGain", "DigitalGain", "Lux")
+MAX_QUEUED_FRAMES = 32
+MAX_QUEUED_PIXEL_BYTES = 96 * 1024**2
 STOP = threading.Event()
 
 
@@ -258,9 +260,14 @@ class PiCam:
             controls={"FrameDurationLimits": (frame_us, frame_us)}, buffer_count=6, transform=turn)
         self.cam.configure(cfg)
         config = self.cam.camera_configuration()
-        self.size = tuple(config["main"]["size"])
+        main = config["main"]
+        self.size = tuple(main["size"])
         if len(self.size) != 2 or any(type(v) is not int or v <= 0 for v in self.size):
             raise ValueError("invalid configured RGB size: %r" % (self.size,))
+        w, h = self.size
+        # make_array may return a view over the copied, padded camera buffer.
+        self.frame_bytes = max(w * 3, main.get("stride", 0)) * h
+        self.frame_bytes = max(self.frame_bytes, main.get("framesize", 0))
         self.cam.start()
         self.limits, self.sent = {}, {}
         self._picture(a, libcamera.controls, frame_us)
@@ -397,6 +404,7 @@ class FakeCam:
     def __init__(self, a):
         self.size = a.size
         self.fps, (w, h) = a.fps, a.size
+        self.frame_bytes = w * h * 3
         self.notes, self.sent = [], {}
         self.limits = {"exposure_ms": [0.1, round(1000 / a.fps, 3)], "gain": [1.0, 16.0]}
         yy, xx = np.mgrid[0:h, 0:w]
@@ -488,13 +496,29 @@ def append_csv(file, rows):
         raise
 
 
+class FrameQueue(queue.Queue):
+    high_water = 0
+
+    def _put(self, item):
+        # Queue holds its mutex here, so the writer cannot race the high-water sample.
+        super()._put(item)
+        self.high_water = max(self.high_water, len(self.queue))
+
+
 class Writer(threading.Thread):
     """Encodes and writes images off the capture loop. A full queue drops the image (counted)."""
 
-    def __init__(self, out, fmt, quality, detecting, annotated):
+    def __init__(self, out, fmt, quality, detecting, annotated, *, frame_bytes):
         super().__init__(daemon=False)
         self.out, self.fmt, self.quality = out, fmt, quality
-        self.q = queue.Queue(maxsize=8)
+        if not 0 < frame_bytes <= MAX_QUEUED_PIXEL_BYTES:
+            raise ValueError("RGB frame size %d bytes exceeds the recording queue budget" % frame_bytes)
+        self.frame_bytes = frame_bytes
+        self.q = FrameQueue(min(MAX_QUEUED_FRAMES, MAX_QUEUED_PIXEL_BYTES // frame_bytes))
+        self.dropped = 0
+        self.first_drop_ns = self.last_drop_ns = None
+        self.write_started_ns = None
+        self.max_queue_wait_ns = self.max_write_ns = 0
         self.draining = threading.Event()
         self.first = self.last = None
         self.saved = self.bytes = 0
@@ -527,6 +551,32 @@ class Writer(threading.Thread):
             except OSError as e:
                 self.annotations["error"] = str(e)
 
+    def submit(self, img, name, row, detections):
+        now_ns = time.monotonic_ns()
+        try:
+            self.q.put_nowait((img, name, row, detections, now_ns))
+        except queue.Full:
+            self.dropped += 1
+            if self.first_drop_ns is None:
+                self.first_drop_ns = now_ns
+            self.last_drop_ns = now_ns
+            return False
+        return True
+
+    def diagnostics(self):
+        started_ns = self.write_started_ns
+        return {"capacity_frames": self.q.maxsize, "high_water_frames": self.q.high_water,
+                "pixel_bytes_per_frame": self.frame_bytes,
+                "max_queue_wait_ms": round(self.max_queue_wait_ns / 1e6, 3),
+                "max_write_ms": round(self.max_write_ns / 1e6, 3),
+                "current_write_ms": round((time.monotonic_ns() - started_ns) / 1e6, 3) if started_ns is not None else None,
+                "first_drop_mono_ns": self.first_drop_ns, "last_drop_mono_ns": self.last_drop_ns}
+
+    def finish_write(self):
+        if self.write_started_ns is not None:
+            self.max_write_ns = max(self.max_write_ns, time.monotonic_ns() - self.write_started_ns)
+            self.write_started_ns = None
+
     def run(self):
         try:
             while True:
@@ -538,7 +588,9 @@ class Writer(threading.Thread):
                     if draining:
                         break
                     continue
-                img, name, row, detections = item
+                img, name, row, detections, queued_ns = item
+                self.write_started_ns = time.monotonic_ns()
+                self.max_queue_wait_ns = max(self.max_queue_wait_ns, self.write_started_ns - queued_ns)
                 image = self.out / name
                 written = False
                 try:
@@ -567,10 +619,12 @@ class Writer(threading.Thread):
                                                for label, score, x, y, w, h in boxes))
                     self.det_images += 1
                     self.det_objects += len(boxes)
+                self.finish_write()
         except Exception as e:
             self.error, self.error_code = str(e) or type(e).__name__, output_exit(e)
             STOP.set()
         finally:
+            self.finish_write()
             self.close_files()
 
     def close_files(self):
@@ -701,13 +755,15 @@ def main():
     signal.signal(signal.SIGINT, lambda *_: STOP.set())
     signal.signal(signal.SIGTERM, lambda *_: STOP.set())
     writer = None
-    captured = dropped = idx = 0
+    captured = idx = 0
     status_warned = False
 
     def put_status(extra):
         nonlocal status_warned
         if a.status:
             try:
+                if writer:
+                    extra["writer_queue"] = writer.diagnostics()
                 atomic_write(a.status, json.dumps(extra, allow_nan=False).encode())
             except (OSError, ValueError, TypeError) as e:
                 if not status_warned:
@@ -716,6 +772,7 @@ def main():
 
     def finish(code, reason):
         saved = writer.saved if writer else 0
+        dropped = writer.dropped if writer else 0
         status = {"mode": "off", "exit_code": code, "stop_reason": reason,
                   "captured": captured, "saved": saved, "dropped": dropped, "queued_unsaved": idx - saved,
                   "t_wall_ms": int(time.time() * 1000)}
@@ -781,7 +838,7 @@ def main():
             out.mkdir(parents=True, exist_ok=True)
             if any(out.iterdir()):
                 raise FileExistsError("Recording folder is not empty: %s" % out)
-            writer = Writer(out, a.format, a.quality, detecting, a.save_annotated)
+            writer = Writer(out, a.format, a.quality, detecting, a.save_annotated, frame_bytes=cam.frame_bytes)
             writer.start()
         except Exception as e:
             with suppress(Exception):
@@ -849,11 +906,8 @@ def main():
                 mono_ns = ts - boot_minus_mono
                 name = "rgb_capture_%d_%d_%d.%s" % (a.sensor_id, idx, wall_ms, a.format)
                 row = [idx, mono_ns, wall_ms, ts] + [finite_number(frame_md.get(k)) for k in FRAME_FIELDS]
-                try:
-                    writer.q.put_nowait((img, name, row, found))
+                if writer.submit(img, name, row, found):
                     idx += 1
-                except queue.Full:
-                    dropped += 1
             if st["prev"] and img is not None:
                 st["last_prev"] = ts
                 try:
@@ -876,7 +930,7 @@ def main():
                 mode = "starting" if not ready else "recording" if recording else "live"
                 put_status({"mode": mode, "camera": cam.model, "size": list(cam.size),
                             "capture_fps": round(fps_now, 1), "save_fps": a.save_fps, "format": a.format,
-                            "saved": writer.saved if writer else 0, "dropped": dropped,
+                            "saved": writer.saved if writer else 0, "dropped": writer.dropped if writer else 0,
                             "mb_written": round(written / 1e6, 1), "mb_per_s": round(mbps, 2),
                             "exposure_ms": round(exposure_us / 1000, 2) if exposure_us else None,
                             "gain": round(gain, 2) if gain else None, "colour_gains": report.get("colour_gains"),
@@ -905,7 +959,7 @@ def main():
         writer.join()
         if writer.error:
             reason, exit_code = "write error: %s" % writer.error, writer.error_code
-        if dropped and not exit_code:
+        if writer.dropped and not exit_code:
             reason, exit_code = "stopped with queue drops", EXIT_DROPPED
         stop_wall_ms = int(time.time() * 1000)
         run = {"recorder": "rgbget_pi", "camera": cam.model, "fake": a.fake, "size": list(cam.size),
@@ -925,7 +979,8 @@ def main():
                               "objects_written": writer.det_objects, "file": "detections.csv",
                               "box": "x, y, w, h in pixels of the saved image, from its top left"} if detecting else None,
                "annotations": dict(writer.annotations),
-               "frames_captured": captured, "frames_saved": writer.saved, "frames_dropped_queue_full": dropped,
+               "writer_queue": writer.diagnostics(),
+               "frames_captured": captured, "frames_saved": writer.saved, "frames_dropped_queue_full": writer.dropped,
                "frames_queued_unsaved": idx - writer.saved, "exit_code": exit_code,
                "mb_written": round(writer.bytes / 1e6, 1), "first_frame": writer.first, "last_frame": writer.last,
                "start_wall_ms": start_wall_ms, "stop_wall_ms": stop_wall_ms,

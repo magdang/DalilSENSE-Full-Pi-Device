@@ -356,6 +356,81 @@ class Settings:
 
 
 # ---------------------------------------------------------------- recorder
+PCI_DEVICES = Path("/sys/bus/pci/devices")
+RP1_LOCK = threading.Lock()
+RP1_CACHE = (float("-inf"), {})
+RP1_FAULT = ("RP1 PCI fault: memory access and bus mastering (DMA) are disabled. "
+             "New hardware captures are blocked.")
+
+
+def probe_rp1(devices):
+    sample = {"state": "unknown", "observed_wall_ms": now_wall_ms()}
+    try:
+        matches = []
+        for device in devices.iterdir():
+            if ((device / "vendor").read_text().strip() == "0x1de4"
+                    and (device / "device").read_text().strip() == "0x0001"):
+                matches.append(device)
+        if len(matches) != 1:
+            return sample
+        device = matches[0]
+        driver = device / "driver"
+        binding = driver.readlink()
+        if binding.name != "rp1" or not driver.is_dir() or (device / "power_state").read_text().strip() != "D0":
+            return sample
+        # Skip a known runtime suspend so a config read does not wake an idle device.
+        try:
+            if (device / "power/runtime_status").read_text().strip() not in ("active", "unsupported"):
+                return sample
+        except FileNotFoundError:
+            pass
+        with (device / "config").open("rb", buffering=0) as config:
+            header = config.read(6)
+        if len(header) != 6 or driver.readlink() != binding:
+            return sample
+        vendor, product, command = struct.unpack("<HHH", header)
+        if (vendor, product) != (0x1de4, 0x0001) or command == 0xffff:
+            return sample
+        sample.update(bdf=device.name, command="0x%04x" % command)
+        # Only the observed dual-disable signature gates a capture.
+        if command & 0x06 == 0:
+            sample.update(state="disabled", error=RP1_FAULT)
+        elif command & 0x06 == 0x06:
+            sample["state"] = "healthy"
+    except (OSError, ValueError):
+        pass
+    return sample
+
+
+def rp1_health(*, fresh=False):
+    global RP1_CACHE
+    with RP1_LOCK:
+        stamp, sample = RP1_CACHE
+        if fresh or time.monotonic() - stamp >= 5:
+            was_blocked = sample.get("live_blocked", False)
+            sample = probe_rp1(PCI_DEVICES)
+            # An inconclusive read is not evidence that a disabled device recovered.
+            if sample["state"] == "disabled" or (sample["state"] == "unknown" and was_blocked):
+                sample["live_blocked"] = True
+            RP1_CACHE = time.monotonic(), sample
+        return sample
+
+
+def uses_rp1(sensor):
+    if sensor == "evt":
+        return EVT_DEVICE not in ("simulated", "none") and Path(EVTGET).name != "evtget_sim.py"
+    if sensor == "thermal":
+        return Path(MLXGET).name != "mlxget_sim"
+    try:
+        return "--fake" not in shlex.split(RGB_ARGS if sensor == "rgb" else IMU_ARGS)
+    except ValueError:
+        return True
+
+
+def rp1_blocks_live(sensor):
+    return uses_rp1(sensor) and rp1_health().get("live_blocked", False)
+
+
 EVT_DEV = {"path": EVT_DEVICE}
 EVT_PAINTS = {"ok": True}        # False: this evtget has no --view (built before the dashboard was updated)
 VIEW_OFF_NOTE = "Event live view is off: evtget is older than this dashboard. Rebuild it: cd ~/tools/evtget && make"
@@ -610,6 +685,8 @@ class Recorder:
                 self.event_retry = time.monotonic() + 5
             try:
                 stop_live_process(self, 5)
+                if CLOSING.is_set() or rp1_blocks_live("evt"):
+                    return
                 device, error = find_evt_device()
                 with self.lock:
                     EVT_DEV["path"], self.event_error = device, error
@@ -648,6 +725,13 @@ class Recorder:
                      ("thermal", "record_thermal"), ("imu", "record_imu")) if c[key]]
         errors = {}
         event = "evt" in requested and self.event_available()
+        available = {"evt"} if event else set()
+        sides = (RGBREC, THERMREC, IMUREC)
+        available.update(side.SENSOR for side in sides if side.SENSOR in requested and side.available())
+        if any(uses_rp1(sensor) for sensor in available):
+            fault = rp1_health(fresh=True).get("error")
+            if fault:
+                raise ValueError(fault)
         if event:
             with self.switch:
                 if not EVT_DEV.get("path") and time.monotonic() >= self.event_retry:
@@ -658,8 +742,8 @@ class Recorder:
             event = bool(EVT_DEV.get("path"))
         if "evt" in requested and not event:
             errors["evt"] = self.event_error or "Event recorder unavailable."
-        for side in (RGBREC, THERMREC, IMUREC):
-            if side.SENSOR in requested and not side.available():
+        for side in sides:
+            if side.SENSOR in requested and side.SENSOR not in available:
                 errors[side.SENSOR] = "%s recorder unavailable." % side.NAME
         if not requested:
             raise ValueError("Choose at least one sensor to record.")
@@ -731,7 +815,7 @@ class Recorder:
                         self.proc, self.event_recording, self.event_exit = proc, True, None
                         self.event_error = ""
                     started.append("evt")
-        for side in (RGBREC, THERMREC, IMUREC):
+        for side in sides:
             if side.SENSOR in requested and side.SENSOR not in errors:
                 if side.start_recording(gdir):
                     started.append(side.SENSOR)
@@ -892,8 +976,24 @@ class Recorder:
             except OSError as e:
                 print("Could not recover %s: %s" % (gdir.name, e), file=sys.stderr)
 
+    def observe_rp1(self):
+        with self.lock:
+            run = self.run if self.mode == "recording" else None
+        available = (("evt", self.event_available), ("rgb", RGBREC.available),
+                     ("thermal", THERMREC.available), ("imu", IMUREC.available))
+        in_run = run is not None and any(uses_rp1(sensor) for sensor in run["started_sensors"])
+        if not in_run and not any(uses_rp1(sensor) and check() for sensor, check in available):
+            return {"state": "skipped"}
+        sample = rp1_health()
+        if in_run and sample["state"] == "disabled":
+            with self.lock:
+                if self.mode == "recording" and self.run is run:
+                    run.setdefault("rp1_fault", sample)
+        return sample
+
     def watch(self):
         while not CLOSING.wait(1):
+            self.observe_rp1()
             with self.lock:
                 p = self.proc
                 live_exit = False
@@ -927,7 +1027,7 @@ class Recorder:
                     with self.lock:
                         if self.proc is None and not self.switch.locked():
                             self.event_error = why
-            elif p is not None and self.event_error and evt_status():
+            elif p is not None and self.event_error and read_telemetry(STATUS)[0]:
                 with self.lock:
                     if self.proc is p:
                         self.event_error = ""
@@ -987,11 +1087,13 @@ class SideRecorder:
     def snapshot(self, group=None):
         with self.lock:
             proc, mode, error, record_error = self.proc, self.mode, self.error, self.record_error
-        status = self.status() if proc is not None else {}
+        status, stale = {}, False
+        if proc is not None:
+            status, stale = (self.status(), False) if proc.poll() is not None else read_telemetry(self.STATUS)
         with self.lock:
             if self.proc is not proc or self.mode != mode:
                 proc, mode, error, record_error = self.proc, self.mode, self.error, self.record_error
-                status = {}
+                status, stale = {}, False
         if mode == "recording":
             record_error = record_error or status.get("error") or ""
             directory = DATA / group / ("%s-%s" % (self.SENSOR, group)) if group else None
@@ -999,10 +1101,17 @@ class SideRecorder:
                 record_error = "%s recording ended (exit %s): see %s" % (self.NAME, proc.returncode, self.LOG)
             if record_error:
                 mode, status = "off", {}
+            elif stale:
+                mode = "stale"
             elif not recording_ready(self.SENSOR, status, directory):
                 mode = "starting"
         elif proc is not None and proc.poll() is not None:
             mode = "off"
+        elif mode == "live":
+            if stale:
+                mode = "stale"
+            elif not status and uses_rp1(self.SENSOR):
+                mode = "starting"
         return mode, record_error or status.get("error") or error, status, record_error
 
     def _spawn(self, args, log_path=None):
@@ -1027,6 +1136,12 @@ class SideRecorder:
                     return
             try:
                 self._stop_proc(10)
+                if CLOSING.is_set():
+                    return
+                if rp1_blocks_live(self.SENSOR):
+                    with self.lock:
+                        self.retry_at = time.monotonic() + 5
+                    return
                 Path(self.STATUS).unlink(missing_ok=True)
                 if CLOSING.is_set():
                     return
@@ -1099,7 +1214,7 @@ class SideRecorder:
                 p = self.proc
                 exited = p is not None and p.poll() is not None
                 check_status = p is not None and (exited or (self.mode == "live" and self.error))
-            status = self.status() if check_status else {}
+            status = (self.status() if exited else read_telemetry(self.STATUS)[0]) if check_status else {}
             with self.lock:
                 if self.proc is not p or self.switch.locked():
                     continue
@@ -1114,7 +1229,7 @@ class SideRecorder:
                         self.error = self.record_error
                     else:
                         self.error = why or ("%s camera not found" % self.NAME if missing else
-                                             "%s live view stopped (exit %s); restarting" % (self.NAME, p.returncode))
+                                             "%s live view stopped (exit %s)." % (self.NAME, p.returncode))
                     self.mode = "off"
                     self.retry_at = time.monotonic() + (30 if missing else 3)
                 elif status.get("mode") == "live":
@@ -1454,8 +1569,17 @@ def device_readings():
         return power, system
 
 
-def evt_status():
-    return read_json(STATUS)
+def read_telemetry(path):
+    # Writers replace the status atomically. Read the mtime from the same inode as the JSON.
+    # Live and recording heartbeats normally arrive at least once a second after initialization.
+    try:
+        with open(path) as f:
+            if time.time() - os.fstat(f.fileno()).st_mtime > 10:
+                return {}, True
+            value = json.load(f)
+        return (value if isinstance(value, dict) else {}), False
+    except (OSError, ValueError):
+        return {}, False
 
 
 def read_json(path):
@@ -1563,14 +1687,16 @@ def recordings():
         clicks_s = (stop_mono - start_mono) / 1e9 if start_mono and stop_mono else (stop - start) / 1000 if start and stop else None
         for sensor, side in (("evt", None), ("rgb", RGBREC), ("thermal", THERMREC), ("imu", IMUREC)):
             q = {}
+            stale = False
             sensor_error = errors.get(sensor)
             if active and side:
                 mode, _, q, record_error = side.snapshot()
+                stale = mode == "stale"
                 sensor_error = sensor_error or record_error
                 if mode != "recording":
                     q = {}
-            elif event_recording:
-                q = evt_status()
+            elif sensor == "evt" and event_recording:
+                q, stale = read_telemetry(STATUS)
             d = pisync.sensor_dir(g, sensor)
             if d is None:
                 if sensor_error or sensor in (run.get("requested_sensors") or []):
@@ -1594,8 +1720,8 @@ def recordings():
             elif finalizing:
                 state = "finalizing"
             elif active:
-                state = "recording" if recording_ready(sensor, q, d) else "starting"
-                if state == "starting":
+                state = "telemetry stale" if stale else "recording" if recording_ready(sensor, q, d) else "starting"
+                if stale or state == "starting":
                     files = size = None
             else:
                 state = ("done" if r and run.get("sync_state") not in ("recording", "finalizing")
@@ -2220,7 +2346,7 @@ function showThermal(t){const q=t.status||{},cams=q.cameras||[],on=t.mode!=='off
 function showImu(t){const q=t.status||{},on=t.mode!=='off';
  $('card-imu').hidden=$('imu-toggle').hidden=$('imu-settings').hidden=!t.available;if(!t.available)return'';
  $('imu-now').hidden=!on;$('ph-imu').hidden=on;$('ph-imu').textContent=t.error||'not running';
- const text=t.mode==='finalizing'?'Saving…':recording&&t.want&&t.error?'Recording failed':t.mode==='starting'?'Starting…':t.mode==='recording'?'Recording':on?(recording?'Live, not recorded':'Live'):'Off';
+ const text=t.mode==='finalizing'?'Saving…':recording&&t.want&&t.error?'Recording failed':t.mode==='stale'?'Telemetry stale':t.mode==='starting'?'Starting…':t.mode==='recording'?'Recording':on?(recording?'Live, not recorded':'Live'):'Off';
  stat('st-imu',text,text==='Recording'?'running':text.startsWith('Live')?'live':'');
  $('imu-now').querySelector('tbody').innerHTML=[['Acceleration (m/s²)','accel',2],['Turning (°/s)','gyro',1],['Compass (µT)','mag',1]].map(([l,k,d])=>
   '<tr><th scope="row">'+l+'</th>'+[0,1,2].map(i=>'<td class="num">'+(q[k]?q[k][i].toFixed(d):'–')+'</td>').join('')+'</tr>').join('');
@@ -2228,7 +2354,7 @@ function showImu(t){const q=t.status||{},on=t.mode!=='off';
  if(!on)return t.want&&recording?t.error:'';
  return q.state==='no imu'?'IMU: no answer on mux port '+q.port+': check its cable':'';}
 function feedState(id,name,mode,failed=false){
- const text=mode==='finalizing'?'Saving…':failed?'Recording failed':mode==='starting'?'Starting…':stalled(name)?'No new frames':mode==='recording'?'Recording':
+ const text=mode==='finalizing'?'Saving…':failed?'Recording failed':mode==='stale'?'Telemetry stale':mode==='starting'?'Starting…':stalled(name)?'No new frames':mode==='recording'?'Recording':
   mode==='live'?(recording?'Live, not recorded':'Live'):'Off';
  stat('st-'+id,text,text==='Recording'?'running':text.startsWith('Live')?'live':'');
 }
@@ -2286,7 +2412,8 @@ async function readStatus(version){
  pill('p-rgb-notes',r.available&&exposure.length?'RGB: '+exposure.join(' · '):'');
  $('rec-time').textContent=recording?fmtS(s.elapsed_s):'';
  const annotationError=recording&&q.annotations?.error;
- const errs=[actionError,s.error,s.setup_error,s.evt_error,s.view_error,...Object.values(s.sensor_errors||{}),
+ const errs=[actionError,s.error,s.rp1?.error,s.run_rp1_fault&&!s.rp1?.error?'RP1 memory access and DMA were observed disabled during this recording.':'',
+  s.setup_error,s.evt_error,s.view_error,...Object.values(s.sensor_errors||{}),
   r.available&&(r.mode!=='off'||(recording&&r.want))?r.error:'',showThermal(s.thermal),showImu(s.imu),
   annotationError?'Could not save annotated RGB frames: '+annotationError:'',
   p.flags.some(f=>f.includes('now'))?'Power: '+p.flags.filter(f=>f.includes('now')).join(', '):'',
@@ -2519,22 +2646,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path.split("?", 1)[0] in ("/", "/index.html"):
             return self._send(200, PAGE, "text/html; charset=utf-8")
         if self.path == "/api/status":
+            rp1 = REC.observe_rp1()
             with REC.lock:
                 mode, group, started, error = REC.mode, REC.group, REC.started_mono, REC.error
                 proc, event_recording, event_error = REC.proc, REC.event_recording, REC.event_error
                 errors = dict(REC.sensor_errors)
+                run_rp1_fault = (REC.run or {}).get("rp1_fault")
             el = time.monotonic() - started if started is not None else None
-            event = evt_status() if proc is not None and proc.poll() is None else {}
+            event, stale = read_telemetry(STATUS) if proc is not None and proc.poll() is None else ({}, False)
             with REC.lock:
                 if REC.proc is not proc or REC.event_recording != event_recording:
                     proc, event_recording, event_error = REC.proc, REC.event_recording, REC.event_error
-                    event = {}
+                    event, stale = {}, False
             event_mode = "off"
             if proc is not None and proc.poll() is None:
-                event_mode = "live"
-                if event_recording:
+                event_mode = "stale" if stale else "live"
+                if event_recording and not stale:
                     directory = DATA / group / ("evt-" + group) if group else None
                     event_mode = "recording" if recording_ready("evt", event, directory) else "starting"
+                elif not stale and not event and uses_rp1("evt"):
+                    event_mode = "starting"
             rgb_mode, rgb_error, rgb_status, rgb_failure = RGBREC.snapshot(group)
             thermal_mode, thermal_error, thermal_status, thermal_failure = THERMREC.snapshot(group)
             imu_mode, imu_error, imu_status, imu_failure = IMUREC.snapshot(group)
@@ -2543,6 +2674,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     errors[sensor] = failure
             power, system = device_readings()
             return self._send(200, {"mode": mode, "group": group, "elapsed_s": el, "error": error,
+                                    "rp1": rp1, "run_rp1_fault": run_rp1_fault,
                                     "evt": event, "evt_mode": event_mode, "evt_available": REC.event_available(),
                                     "evt_error": event_error, "setup_error": REC.setup_error, "sensor_errors": errors,
                                     "power": power, "sys": system,
@@ -2830,7 +2962,8 @@ def main():
     server = Server((BIND, PORT), Handler)  # fail on a busy port before opening any device
     server.timeout = .5
     try:
-        if EVENT and os.path.exists(SETUP):
+        event_blocked = EVENT and rp1_blocks_live("evt")
+        if EVENT and not event_blocked and os.path.exists(SETUP):
             try:
                 subprocess.run([SETUP], check=True, timeout=20)
             except (OSError, subprocess.SubprocessError) as e:
@@ -2838,7 +2971,8 @@ def main():
                 print(REC.setup_error, file=sys.stderr, flush=True)
         if not CLOSING.is_set() and REC.event_available():
             EVT_PAINTS["ok"], EVT_ROI["ok"] = evtget_can()
-            CFG.ask_camera()
+            if not event_blocked:
+                CFG.ask_camera()
         recovery = threading.Thread(target=REC.recover_recordings, daemon=True)
         recovery.start()
         while recovery.is_alive() and not CLOSING.is_set():

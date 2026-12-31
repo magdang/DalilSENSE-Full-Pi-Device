@@ -9,23 +9,29 @@ Writes accel.csv (m/s2), gyro.csv (degrees/s), mag.csv (microtesla): mono_ns, wa
 printed on the board, not turned. mono_ns is the kernel clock of the other recorders.
 
 A thermal image keeps the bus busy for about 40 ms, so samples are not read one by one: the accelerometer and the gyroscope
-collect up to 32 samples themselves (0.3 s) and these are fetched about ten times a second. Their times are worked out from
+collect up to 32 samples themselves (0.3 s) and these are fetched on a 25 ms service cadence. Their times are worked out from
 the sensor's own steady rate and are right to about one sample (10 ms). The bus is shared with mlxget_pi by its lock
 (flock on /dev/i2c-1 around "select the mux socket + transfer").
 
-Exit code: 0 clean, 2 wrong options, 4 no IMU (the reason is in --status and the log).
+Recording queues up to 256 service batches for the file writer. Stop drains the queue and syncs the CSVs, so a stalled
+filesystem can delay finalization. The manifest counts complete CSV rows and reports dropped rows, uncertain
+tails, and unconfirmed durability separately.
+Service gaps are measured between successful FIFO status reads for each chip, including empty FIFOs.
+
+Exit code: 0 clean, 1 recording I/O or queue failure, 2 wrong options, 4 no IMU.
 Only Python's standard library.
 """
 import argparse
-import csv
 import ctypes
 import fcntl
 import json
 import math
 import os
+import queue
 import shutil
 import signal
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -39,6 +45,9 @@ ACCEL_SETUP = ((0x20, 0x57), (0x23, 0x18), (0x24, 0x40), (0x2E, 0x00), (0x2E, 0x
 GYRO_SETUP = ((0x20, 0x3F), (0x23, 0x10), (0x24, 0x40), (0x2E, 0x00), (0x2E, 0x40))      # 95/100 Hz; 500 deg/s; FIFO the same way
 MAG_SETUP = ((0x00, 0x14), (0x01, 0x20), (0x02, 0x00))                                   # 30 Hz; +-1.3 gauss; continuous
 MAG_AGR_SETUP = ((0x60, 0x88), (0x61, 0x02), (0x62, 0x10))                               # LSM303AGR, the newer compass: 50 Hz; continuous
+POLL_S, MAG_POLL_S = .025, .100
+SERVICE_GAP_BUDGET_NS = 100_000_000  # Less than a third of the shortest FIFO fill time.
+WRITE_QUEUE_BATCHES = 256
 
 
 class NoImu(Exception):
@@ -150,6 +159,10 @@ class Imu:
         self.gyro, self.agr = GYROS[0], False
         self.gyro_name, self.lost, self.errors = "", 0, 0
         self.next_mag = 0
+        self.full = {"accel": 0, "gyro": 0}
+        self.last_service = {}
+        self.max_service_gap = dict.fromkeys(self.full, 0)
+        self.long_service_gaps = dict.fromkeys(self.full, 0)
 
     def _at(self, port, work):
         """`work` with the mux on `port`, while no other program uses the bus."""
@@ -202,15 +215,22 @@ class Imu:
         self.gyro_name = GYRO_IDS[self._at(self.port, setup)]
         self.clocks = {ACCEL: Clock(100), self.gyro: Clock(95 if self.gyro_name == "L3GD20" else 100)}
 
-    def _fifo(self, addr):
+    def _fifo(self, name, addr):
         """All samples waiting in one chip: (raw samples, time of reading)."""
         def work():
             src = self.bus.transfer(addr, b"\x2f", 1)[0]
             n = 0 if src & 0x20 else 32 if src & 0x40 else src & 0x1F
             now = time.monotonic_ns()                                      # before the samples are fetched: they existed by now
-            return [self.bus.transfer(addr, b"\xa8", 6) for _ in range(n)], now, bool(src & 0x40)
-        raw, now, full = self._at(self.port, work)
-        self.lost += full                                                  # the memory ran full: samples before it may be gone
+            if src & 0x40:
+                self.full[name] += 1
+                self.lost += 1
+            if name in self.last_service:
+                gap = now - self.last_service[name]
+                self.max_service_gap[name] = max(self.max_service_gap[name], gap)
+                self.long_service_gaps[name] += gap > SERVICE_GAP_BUDGET_NS
+            self.last_service[name] = now
+            return [self.bus.transfer(addr, b"\xa8", 6) for _ in range(n)], now
+        raw, now = self._at(self.port, work)
         return [[int.from_bytes(r[i:i + 2], "little", signed=True) for i in (0, 2, 4)] for r in raw], now
 
     def read(self):
@@ -218,7 +238,7 @@ class Imu:
         out, failed = {}, None
         for name, addr, scale in (("accel", ACCEL, lambda v: (v >> 4) * .002 * G), ("gyro", self.gyro, lambda v: v * .0175)):
             try:
-                raw, now = self._fifo(addr)
+                raw, now = self._fifo(name, addr)
             except OSError as e:                                           # keep what the other chip gave
                 failed, self.errors = e, self.errors + 1
                 continue
@@ -228,12 +248,13 @@ class Imu:
             raise failed
         out["mag"] = []
         if time.monotonic() >= self.next_mag:
-            self.next_mag = time.monotonic() + .095
             try:
                 d = self._at(self.port, lambda: self.bus.transfer(MAG, b"\xe8" if self.agr else b"\x03", 6))
             except OSError:
                 self.errors += 1
                 return out
+            finally:
+                self.next_mag = time.monotonic() + MAG_POLL_S
             if self.agr:
                 out["mag"] = [(time.monotonic_ns(), *(int.from_bytes(d[i:i + 2], "little", signed=True) * .15 for i in (0, 2, 4)))]
                 return out
@@ -243,11 +264,37 @@ class Imu:
         return out
 
 
-def write_json(path, value, indent=None):
+def write_json(path, value, indent=None, sync=False, observed_wall_ms=None):
     tmp = str(path) + ".tmp"
     with open(tmp, "w") as f:
         json.dump(value, f, indent=indent)
+        if sync:
+            f.flush()
+            os.fsync(f.fileno())
+    if observed_wall_ms is not None:
+        observed_ns = observed_wall_ms * 1_000_000
+        os.utime(tmp, ns=(observed_ns, observed_ns))
     os.replace(tmp, path)
+
+
+class CsvRollbackError(OSError):
+    pass
+
+
+def write_rows(file, rows, offset):
+    data = "".join("%d,%d,%.4f,%.4f,%.4f\r\n" % (ts, (ts + offset) // 1_000_000, x, y, z)
+                   for ts, x, y, z in rows).encode("ascii")
+    end = file.tell()
+    try:
+        if file.write(data) != len(data):
+            raise OSError("short CSV write")
+    except OSError as e:
+        # Keep complete batches readable even if a write stopped mid-row.
+        try:
+            file.truncate(end)
+        except OSError as rollback:
+            raise CsvRollbackError("%s; CSV rollback failed, tail uncertain: %s" % (e, rollback)) from rollback
+        raise
 
 
 def main():
@@ -265,17 +312,25 @@ def main():
     a = p.parse_args()
     if not (a.out or a.live or a.probe):
         p.error("say -o FOLDER, -l or --probe")
-    stop = []
+    stop = False
+
+    def request_stop(*_):
+        nonlocal stop
+        stop = True
+
     for s in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(s, lambda *_: stop.append("stopped"))
+        signal.signal(s, request_stop)
 
     mode, files, n, mb = "recording" if a.out else "live", {}, {"accel": 0, "gyro": 0, "mag": 0}, 0.0
 
-    def status(state, **more):
+    def status(state, observed_wall_ms=None, **more):
         if a.status:
+            if observed_wall_ms is None:
+                observed_wall_ms = time.time_ns() // 1_000_000
             try:
                 write_json(a.status, dict({"mode": mode, "state": state, "port": a.port, "saved": len(files), "mb_written": round(mb, 2),
-                                           "dropped": 0}, **more))
+                                           "dropped": 0, "observed_wall_ms": observed_wall_ms}, **more),
+                           observed_wall_ms=observed_wall_ms)
             except OSError:
                 pass
 
@@ -303,74 +358,192 @@ def main():
 
     start, start_wall = time.monotonic_ns(), time.time_ns()
     offset = start_wall - start                                            # one offset for the whole run: the files' two clocks stay in step
-    if a.out:
-        a.out.mkdir(parents=True, exist_ok=True)
-        for name in n:
-            f = open(a.out / (name + ".csv"), "w", newline="")
-            files[name] = (f, csv.writer(f))
-            files[name][1].writerow(["mono_ns", "wall_ms", "x", "y", "z"])
+    pending = queue.Queue(maxsize=WRITE_QUEUE_BATCHES)
+    capture_done = threading.Event()
+    # Replace one snapshot independently of the FIFO of CSV batches.
+    telemetry = None
+    queue_peak = 0
+    written = dict.fromkeys(n, 0)
+    writer_errors = {}
+    durability_unconfirmed = {}
+    uncertain_tail = {}
+    disk_stop = None
+
+    def write_recording():
+        nonlocal mb, disk_stop
+        try:
+            a.out.mkdir(parents=True, exist_ok=True)
+            header = b"mono_ns,wall_ms,x,y,z\r\n"
+            for name in n:
+                path = a.out / (name + ".csv")
+                f = None
+                try:
+                    f = open(path, "xb", buffering=0)
+                    if f.write(header) != len(header):
+                        raise OSError("short CSV header write")
+                except OSError as e:
+                    writer_errors[name] = str(e)
+                    if f is not None:
+                        try:
+                            try:
+                                f.close()
+                            finally:
+                                path.unlink()
+                        except OSError as cleanup:
+                            writer_errors[name + " header cleanup"] = str(cleanup)
+                else:
+                    files[name] = f
+            checked = time.monotonic()
+            published = None
+            while not (capture_done.is_set() and pending.empty()):
+                try:
+                    batch = pending.get(timeout=POLL_S)
+                except queue.Empty:
+                    batch = {}
+                for name, rows in batch.items():
+                    if rows and name in files and name not in writer_errors:
+                        try:
+                            write_rows(files[name], rows, offset)
+                            written[name] += len(rows)
+                        except CsvRollbackError as e:
+                            uncertain_tail[name] = len(rows)
+                            writer_errors[name] = str(e)
+                        except Exception as e:
+                            writer_errors[name] = str(e) or type(e).__name__
+                now = time.monotonic()
+                if now - checked >= 1 and not disk_stop and "disk check" not in writer_errors:
+                    checked = now
+                    try:
+                        mb = sum(f.tell() for f in files.values()) / 1e6
+                        if shutil.disk_usage(a.out).free < a.min_free_gb * 1e9:
+                            disk_stop = "disk almost full (less than %.1f GB free)" % a.min_free_gb
+                    except OSError as e:
+                        writer_errors["disk check"] = str(e)
+                update = telemetry
+                if update and update is not published and not (stop or capture_done.is_set() or writer_errors or disk_stop):
+                    status(**update)
+                    published = update
+        except Exception as e:
+            writer_errors["writer"] = str(e) or type(e).__name__
+        finally:
+            for name, f in files.items():
+                try:
+                    os.fsync(f.fileno())
+                except OSError as e:
+                    durability_unconfirmed[name] = written[name]
+                    writer_errors[name + " fsync"] = str(e)
+                try:
+                    f.close()
+                except OSError as e:
+                    writer_errors[name + " close"] = str(e)
+
     print("imuget_pi: IMU on mux socket %d (gyroscope %s), %s" % (a.port, imu.gyro_name, a.out or "live only"), flush=True)
+    if a.out:
+        writer = threading.Thread(target=write_recording)
+        writer.start()
 
     latest, breaks, bad_since, connected, reason = {}, 0, None, True, None
-    checked = shown = rate_at = seen = time.monotonic()
+    shown = rate_at = seen = time.monotonic()
     rate_n, rate = 0, None
-    while not stop:
-        t = time.monotonic()
-        try:
-            if not connected:
-                imu.connect()
-                connected, seen = True, t
-                print("imuget_pi: the IMU is back", flush=True)
-            new = imu.read()
-            if new["accel"]:
-                bad_since, seen = None, t
-            elif t - seen > 1:                                             # answers but measures nothing: it lost power for a moment
-                raise OSError("no new samples")
-        except (OSError, NoImu) as e:
+    try:
+        while not (stop or writer_errors or disk_stop):
+            t = time.monotonic()
             new = {}
-            bad_since = bad_since or t
-            if connected and t - bad_since > 1:                            # a single error is nothing; a second of them is a loose cable
-                connected, breaks = False, breaks + 1
-                print("warn: the IMU does not answer (%s): trying again" % e, file=sys.stderr, flush=True)
-        for name, rows in new.items():
-            rows = [r for r in rows if not a.out or r[0] >= start]         # nothing from before the start
-            n[name] += len(rows)
-            if rows:
-                latest[name] = [round(v, 2) for v in rows[-1][1:]]
-            if files:
-                files[name][1].writerows((ts, (ts + offset) // 1_000_000, "%.4f" % x, "%.4f" % y, "%.4f" % z) for ts, x, y, z in rows)
-        now = time.monotonic()
-        if now - rate_at >= 2:
-            rate, rate_n, rate_at = (n["accel"] - rate_n) / (now - rate_at), n["accel"], now
-        if now - checked >= 1 and files:
-            checked = now
-            for f, _ in files.values():
-                f.flush()
-            mb = sum(f.tell() for f, _ in files.values()) / 1e6
-            if shutil.disk_usage(a.out).free < a.min_free_gb * 1e9:
-                reason = "disk almost full (less than %.1f GB free)" % a.min_free_gb
+            try:
+                if not connected:
+                    imu.connect()
+                    connected, seen = True, t
+                    print("imuget_pi: the IMU is back", flush=True)
+                new = imu.read()
+                if new.get("accel"):
+                    bad_since, seen = None, t
+                elif t - seen > 1:                                         # answers but measures nothing: it lost power for a moment
+                    raise OSError("no new samples")
+            except (OSError, NoImu) as e:
+                bad_since = bad_since or t
+                if connected and t - bad_since > 1:                        # a single error is nothing; a second of them is a loose cable
+                    connected, breaks = False, breaks + 1
+                    print("warn: the IMU does not answer (%s): trying again" % e, file=sys.stderr, flush=True)
+            for name, rows in new.items():
+                if a.out:
+                    new[name] = rows = [r for r in rows if r[0] >= start]   # nothing from before the start
+                n[name] += len(rows)
+                if rows:
+                    latest[name] = [round(v, 2) for v in rows[-1][1:]]
+            now = time.monotonic()
+            if now - rate_at >= 2:
+                rate, rate_n, rate_at = (n["accel"] - rate_n) / (now - rate_at), n["accel"], now
+            update = None
+            if a.status and now - shown >= .2:
+                shown = now
+                update = dict(state="ok" if connected and not bad_since else "no imu", hz=None if rate is None else round(rate, 1),
+                              observed_wall_ms=time.time_ns() // 1_000_000, samples=n["accel"], overruns=imu.lost,
+                              read_errors=imu.errors, **({} if bad_since else latest))
+            if a.out and any(new.values()):
+                try:
+                    pending.put_nowait(new)
+                except queue.Full:
+                    queue_peak = pending.maxsize
+                    writer_errors["queue"] = "recording writer queue full (%d batches)" % WRITE_QUEUE_BATCHES
+                    break
+            if stop or writer_errors or disk_stop:
                 break
-        if now - shown >= .2:
-            shown = now
-            status("ok" if connected and not bad_since else "no imu", hz=None if rate is None else round(rate, 1), samples=n["accel"], overruns=imu.lost,
-                   read_errors=imu.errors, **({} if bad_since else latest))
-        if a.seconds and (time.monotonic_ns() - start) / 1e9 >= a.seconds:
-            reason = "time is up"
-            break
-        time.sleep(max(0.0, .1 - (time.monotonic() - t)))
+            if a.seconds and time.monotonic_ns() - start >= a.seconds * 1e9:
+                reason = "time is up"
+                break
+            if a.out:
+                # The writer can remove batches between enqueue and this occupancy sample.
+                depth = pending.qsize()
+                queue_peak = max(queue_peak, depth)
+                if update:
+                    telemetry = dict(update, queue_depth_batches=depth, queue_peak_batches=queue_peak)
+            elif update:
+                status(**update)
+            time.sleep(max(0.0, POLL_S - (time.monotonic() - t)))
+    finally:
+        seconds = (time.monotonic_ns() - start) / 1e9
+        if a.out:
+            if reason is None and not stop:
+                reason = "writer error" if writer_errors else disk_stop
+            reason = reason or "stopped"
+            capture_done.set()
+            writer.join()
 
-    seconds = (time.monotonic_ns() - start) / 1e9
     if a.out:
-        for f, _ in files.values():
-            f.close()
-        write_json(a.out / "run.json", {
+        dropped = {name: n[name] - written[name] - uncertain_tail.get(name, 0) for name in n}
+        streams = {"accel": "m/s2, +-4 g, 100 Hz", "gyro": "degrees/s, +-500, about 100 Hz", "mag": "microtesla, about 10 Hz, not calibrated"}
+        run = {
             "recorder": "imuget_pi", "sensor": "Adafruit 9-DOF 1714: %s + %s" % ("LSM303AGR" if imu.agr else "LSM303DLHC", imu.gyro_name), "mux_port": a.port,
-            "files": {"accel.csv": "m/s2, +-4 g, 100 Hz", "gyro.csv": "degrees/s, +-500, about 100 Hz", "mag.csv": "microtesla, about 10 Hz, not calibrated"},
+            "files": {name + ".csv": streams[name] for name in files},
             "axes": "as printed on the board; " + MOUNTED,
-            "start_mono_ns": start, "start_wall_ms": start_wall // 1_000_000, "duration_s": round(seconds, 3), "samples": n,
+            "start_mono_ns": start, "start_wall_ms": start_wall // 1_000_000, "duration_s": round(seconds, 3), "samples": written,
             "read_errors": imu.errors, "connection_breaks": breaks, "times_the_sensors_memory_ran_full": imu.lost,
-            "stop_reason": reason or stop[0]}, indent=2)
-        print("imuget_pi: %d accelerometer, %d gyroscope, %d compass samples, %s" % (n["accel"], n["gyro"], n["mag"], reason or stop[0]), flush=True)
+            "times_the_sensors_memory_ran_full_by_channel": imu.full,
+            "service_gap_budget_ms": SERVICE_GAP_BUDGET_NS / 1e6,
+            "service_gap_max_ms": {name: round(ns / 1e6, 3) for name, ns in imu.max_service_gap.items()},
+            "service_gaps_over_budget": imu.long_service_gaps,
+            "writer_samples_dropped": dropped, "writer_errors": writer_errors, "stop_reason": reason, "disk_stop": disk_stop,
+            "writer_samples_uncertain_tail": uncertain_tail, "writer_samples_durability_unconfirmed": durability_unconfirmed,
+            "queue_peak_batches": queue_peak,
+        }
+        try:
+            write_json(a.out / "run.json", run, indent=2, sync=True)
+            dir_fd = os.open(a.out, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError as e:
+            writer_errors["manifest"] = str(e)
+        error = ", ".join("%s: %s" % item for item in writer_errors.items())
+        status("error" if error else "off", error=error, stop_reason=reason, dropped=sum(dropped.values()),
+               samples=written["accel"], overruns=imu.lost, read_errors=imu.errors,
+               queue_depth_batches=pending.qsize(), queue_peak_batches=queue_peak)
+        if error:
+            print("error: %s. Dropped rows %s, uncertain tail rows %s, durability unconfirmed %s" %
+                  (error, dropped, uncertain_tail, durability_unconfirmed), file=sys.stderr, flush=True)
+            return 1
+        print("imuget_pi: %d accelerometer, %d gyroscope, %d compass samples, %s" % (written["accel"], written["gyro"], written["mag"], reason), flush=True)
     return 0
 
 

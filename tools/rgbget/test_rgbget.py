@@ -38,13 +38,11 @@ class RecorderTest(unittest.TestCase):
                      "--status", str(self.status), "--preview", str(self.preview), "--preview-width", "32",
                      "--detect", "fake", "--save-annotated"]
 
-    def record(self, count=3, before_stop=None, configure=None):
+    def record(self, count=3, configure=None):
         next_frame = rgb.FakeCam.next_frame
 
         def capture(cam, want):
             if cam.n >= count:
-                if before_stop:
-                    before_stop()
                 rgb.STOP.set()
                 return None, None
             return next_frame(cam, want)
@@ -63,6 +61,7 @@ class RecorderTest(unittest.TestCase):
         self.assertEqual(run["frames_saved"], len(clean))
         self.assertEqual(status["saved"], len(clean))
         self.assertEqual(run["frames_queued_unsaved"], status["queued_unsaved"])
+        self.assertEqual(run["writer_queue"], status["writer_queue"])
         self.assertEqual({p.name for p in self.out.glob("*.png")}, {r["file"] for r in clean})
         for mark, frame in zip((run["first_frame"], run["last_frame"]), (clean[0], clean[-1]) if clean else (None, None)):
             self.assertEqual(mark, {k: int(frame[k]) for k in ("idx", "mono_ns", "wall_ms")} if frame else None)
@@ -124,6 +123,8 @@ class RecorderTest(unittest.TestCase):
         run = self.check_counts(rgb.EXIT_LOW_DISK)
         self.assertEqual(run["frames_saved"], 1)
         self.assertGreaterEqual(run["frames_queued_unsaved"], 1)
+        self.assertEqual(run["frames_captured"], sum(run[key] for key in
+                         ("frames_saved", "frames_queued_unsaved", "frames_dropped_queue_full")))
 
     def test_capture_failure_drains_and_filters_metadata(self):
         next_frame = rgb.FakeCam.next_frame
@@ -143,21 +144,76 @@ class RecorderTest(unittest.TestCase):
         self.assertTrue(all(not r["exposure_us"] and not r["analogue_gain"] and not r["lux"]
                             for r in rows(self.out / "frames.csv")))
 
-    def test_full_queue_drains_after_stop(self):
-        release = threading.Event()
-        encode = rgb.encode
+    def test_full_queue_drops_and_resumes_contiguous_numbering(self):
+        release, writing, resumed = threading.Event(), threading.Event(), threading.Event()
+        atomic_write = rgb.atomic_write
+        capture_frame = rgb.FakeCam.next_frame
+        capacity = 32
+        burst = capacity + 3
+        live_queue = None
 
-        def slow_writer(*args):
-            if threading.current_thread() is not threading.main_thread() and not release.wait(3):
-                raise RuntimeError("test writer release timed out")
-            return encode(*args)
+        def slow_writer(path, data):
+            writer = threading.current_thread()
+            if isinstance(writer, rgb.Writer) and path.parent == self.out:
+                if writer.saved == 0:
+                    writing.set()
+                    if not release.wait(4):
+                        raise RuntimeError("test writer release timed out")
+                else:
+                    resumed.set()
+            return atomic_write(path, data)
 
-        with patch.object(rgb, "encode", slow_writer):
-            self.assertEqual(self.record(count=13, before_stop=release.set), rgb.EXIT_DROPPED)
+        def capture(cam, want):
+            nonlocal live_queue
+            if cam.n == 1:
+                self.assertTrue(writing.wait(4))
+            if cam.n == burst:
+                live_queue = json.loads(self.status.read_text())["writer_queue"]
+                release.set()
+                self.assertTrue(resumed.wait(4))
+            if cam.n == burst + 1:
+                rgb.STOP.set()
+                return None, None
+            return capture_frame(cam, want)
+
+        with patch.object(rgb, "atomic_write", slow_writer):
+            self.assertEqual(self.record(configure=capture), rgb.EXIT_DROPPED)
         run = self.check_counts(rgb.EXIT_DROPPED)
-        self.assertGreater(run["frames_dropped_queue_full"], 0)
-        self.assertEqual(run["frames_saved"] + run["frames_dropped_queue_full"], 13)
+        self.assertGreater(live_queue["current_write_ms"], 0)
+        self.assertEqual(run["frames_dropped_queue_full"], 2)
+        self.assertEqual(run["frames_saved"], burst - 1)
         self.assertEqual(run["frames_queued_unsaved"], 0)
+        stats = run["writer_queue"]
+        self.assertEqual((stats["capacity_frames"], stats["high_water_frames"]), (capacity, capacity))
+        self.assertLess(stats["first_drop_mono_ns"], stats["last_drop_mono_ns"])
+        self.assertGreater(stats["max_queue_wait_ms"], 0)
+        self.assertGreaterEqual(stats["max_write_ms"], live_queue["current_write_ms"])
+        self.assertIsNone(stats["current_write_ms"])
+        for idx, row in enumerate(rows(self.out / "frames.csv")):
+            self.assertEqual(row["idx"], str(idx))
+            self.assertTrue(row["file"].startswith(f"rgb_capture_0_{idx}_"))
+
+    def test_queue_capacity_accounts_for_padded_camera_buffer(self):
+        cam = rgb.PiCam.__new__(rgb.PiCam)
+        cam.cam = Mock()
+        width, height = 4096, 2730
+        stride = width * 3 + 64
+        cam.cam.camera_configuration.return_value = {"main": {"size": (width, height), "stride": stride}}
+        cam._picture = Mock()
+        cam._start(SimpleNamespace(fps=4, rotate=0, size=(1014, 760)), Mock())
+        self.out.mkdir()
+        writer = rgb.Writer(self.out, "png", 90, False, False, frame_bytes=cam.frame_bytes)
+        self.addCleanup(writer.close_files)
+        self.assertEqual(writer.frame_bytes, stride * height)
+        self.assertEqual(writer.q.maxsize, 2)  # Three packed frames fit, three padded frames do not.
+        self.assertLessEqual(writer.q.maxsize * writer.frame_bytes, 96 * 1024**2)
+        image = np.empty((height, stride), dtype=np.uint8)[:, :width * 3].reshape(height, width, 3)
+        self.assertTrue(writer.submit(image, "first.png", [], None))
+        self.assertTrue(writer.submit(image, "second.png", [], None))
+        self.assertFalse(writer.submit(image, "third.png", [], None))
+        self.assertIs(writer.q.get_nowait()[0], image)
+        with self.assertRaisesRegex(ValueError, "queue budget"):
+            rgb.Writer(self.out, "png", 90, False, False, frame_bytes=96 * 1024**2 + 1)
 
     def test_metadata_rename_failure_keeps_saved_count(self):
         replace = rgb.os.replace
@@ -187,7 +243,9 @@ atomic_write = rgb.atomic_write
 join = rgb.Writer.join
 
 def capture(cam, want):
-    if cam.n == 3:
+    if cam.n == 1:
+        assert blocked.wait(4)
+    if cam.n == 35:
         signal.raise_signal(signal.SIGTERM)
         return None, None
     cam.n += 1
@@ -223,24 +281,24 @@ sys.exit(rgb.main())
                 self.assertNotEqual(json.loads(self.status.read_text())["mode"], "off")
                 self.assertEqual(rows(self.out / "frames.csv"), [])
                 _, error = proc.communicate(input=b"x", timeout=4)
-                self.assertEqual(proc.returncode, 0, error.decode())
+                self.assertEqual(proc.returncode, rgb.EXIT_DROPPED, error.decode())
             finally:
                 if proc.poll() is None:
                     proc.kill()
                     proc.communicate(timeout=4)
-        run = self.check_counts(0)
-        self.assertEqual((run["frames_captured"], run["frames_saved"], run["annotations"]["saved"]), (3, 3, 3))
-        self.assertEqual((run["frames_dropped_queue_full"], run["frames_queued_unsaved"]), (0, 0))
-        self.assertEqual([r["idx"] for r in rows(self.out / "frames.csv")], ["0", "1", "2"])
+        run = self.check_counts(rgb.EXIT_DROPPED)
+        self.assertEqual((run["frames_captured"], run["frames_saved"], run["annotations"]["saved"]), (35, 33, 33))
+        self.assertEqual((run["frames_dropped_queue_full"], run["frames_queued_unsaved"]), (2, 0))
+        self.assertEqual([int(r["idx"]) for r in rows(self.out / "frames.csv")], list(range(33)))
 
     def test_queue_timeout_before_stop_does_not_hide_last_frame(self):
         self.out.mkdir()
-        writer = rgb.Writer(self.out, "png", 90, False, False)
+        writer = rgb.Writer(self.out, "png", 90, False, False, frame_bytes=12)
         get = writer.q.get
 
         def empty_then_stop(block=True, timeout=None):
             if block:
-                writer.q.put_nowait((np.zeros((2, 2, 3), dtype=np.uint8), "last.png", [0, 1, 2, 3, *([None] * 4)], None))
+                writer.submit(np.zeros((2, 2, 3), dtype=np.uint8), "last.png", [0, 1, 2, 3, *([None] * 4)], None)
                 writer.draining.set()
                 raise rgb.queue.Empty
             return get(block=block, timeout=timeout)

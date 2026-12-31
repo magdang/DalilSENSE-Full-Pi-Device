@@ -21,6 +21,7 @@ import unittest
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from functools import partial
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -355,6 +356,78 @@ class Faults(unittest.TestCase):
         self.assertIsNone(json.loads((d.g / "run.json").read_text())["thermal"])
 
 
+def pci_function(devices, bdf="0007:02:00.0", *, vendor=0x1de4, device=1, command=6):
+    fn = devices / bdf
+    fn.mkdir(parents=True)
+    (fn / "vendor").write_text("0x%04x\n" % vendor)
+    (fn / "device").write_text("0x%04x\n" % device)
+    (fn / "power_state").write_text("D0\n")
+    driver = devices.parent / "rp1"
+    driver.mkdir(exist_ok=True)
+    (fn / "driver").symlink_to(driver, target_is_directory=True)
+    (fn / "config").write_bytes(struct.pack("<HHH", vendor, device, command))
+    return fn
+
+
+class Rp1Health(unittest.TestCase):
+    def setUp(self):
+        import dashboard as d
+
+        self.d = d
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.devices = Path(tmp) / "devices"
+
+    def test_exact_ids_and_dual_disable(self):
+        d = self.d
+        pci_function(self.devices, "0000:01:00.0", vendor=0x1234, command=0)
+        pci_function(self.devices, "0000:02:00.0", device=2, command=0)
+        self.assertEqual(d.probe_rp1(self.devices)["state"], "unknown")
+        fn = pci_function(self.devices, command=0x0406)
+        sample = d.probe_rp1(self.devices)
+        self.assertEqual((sample["state"], sample["bdf"], sample["command"]), ("healthy", fn.name, "0x0406"))
+        for command, state in ((0, "disabled"), (0x0400, "disabled"), (2, "unknown"), (4, "unknown"),
+                               (0xffff, "unknown")):
+            with self.subTest(command=command):
+                (fn / "config").write_bytes(struct.pack("<HHH", 0x1de4, 1, command))
+                self.assertEqual(d.probe_rp1(self.devices)["state"], state)
+
+    def test_matching_device_bound_to_another_driver_is_unknown(self):
+        fn = pci_function(self.devices, command=0)
+        other = self.devices.parent / "vfio-pci"
+        other.mkdir()
+        (fn / "driver").unlink()
+        (fn / "driver").symlink_to(other, target_is_directory=True)
+        self.assertEqual(self.d.probe_rp1(self.devices)["state"], "unknown")
+
+    def test_absent_unbound_suspended_unreadable_and_ambiguous(self):
+        d = self.d
+        self.assertEqual(d.probe_rp1(self.devices)["state"], "unknown")
+        fn = pci_function(self.devices, command=0)
+        (fn / "power_state").write_text("D3hot\n")
+        self.assertEqual(d.probe_rp1(self.devices)["state"], "unknown")
+        (fn / "power_state").write_text("D0\n")
+        (fn / "power").mkdir()
+        runtime = fn / "power/runtime_status"
+        runtime.write_text("suspended\n")
+        self.assertEqual(d.probe_rp1(self.devices)["state"], "unknown")
+        runtime.write_text("active\n")
+        config = fn / "config"
+        good = config.read_bytes()
+        config.unlink()
+        self.assertEqual(d.probe_rp1(self.devices)["state"], "unknown")
+        config.write_bytes(good[:5])
+        self.assertEqual(d.probe_rp1(self.devices)["state"], "unknown")
+        config.write_bytes(struct.pack("<HHH", 0x1234, 1, 0))
+        self.assertEqual(d.probe_rp1(self.devices)["state"], "unknown")
+        config.write_bytes(good)
+        binding = (fn / "driver").readlink()
+        (fn / "driver").unlink()
+        self.assertEqual(d.probe_rp1(self.devices)["state"], "unknown")
+        (fn / "driver").symlink_to(binding, target_is_directory=True)
+        pci_function(self.devices, "0000:03:00.0")
+        self.assertEqual(d.probe_rp1(self.devices)["state"], "unknown")
+
+
 class RecordingLifecycle(unittest.TestCase):
     def setUp(self):
         import dashboard as d
@@ -367,6 +440,8 @@ class RecordingLifecycle(unittest.TestCase):
             d, DATA=root, SETTINGS=root / "settings.json", STATUS=str(root / "evt.json"),
             LIVE_LOG=str(root / "evt.log"), SETUP="/none", MIN_FREE_GB=0,
             CLOSING=threading.Event(), EVT_DEV={"path": "fake"}, EVT_PAINTS={"ok": True}, EVT_ROI={"ok": True},
+            PCI_DEVICES=root / "pci" / "devices", RP1_CACHE=(float("-inf"), {}),
+            EVT_DEVICE="", EVTGET="evtget", RGB_ARGS="", MLXGET="mlxget_pi", IMU_ARGS="",
             REC=d.Recorder(), RGBREC=d.RgbRecorder(), THERMREC=d.ThermalRecorder(), IMUREC=d.ImuRecorder(),
             find_evt_device=Mock(return_value=("fake", "")), evtget_can=Mock(return_value=(True, True)),
             device_readings=Mock(return_value=({}, {}))))
@@ -421,6 +496,171 @@ class RecordingLifecycle(unittest.TestCase):
 
     def run_metadata(self, group):
         return json.loads((self.d.DATA / group / "run.json").read_text())
+
+    def test_main_gates_event_hardware_setup_but_keeps_preview_startup(self):
+        d = self.d
+        config = pci_function(d.PCI_DEVICES, command=0) / "config"
+        setup = d.DATA / "setup"
+        setup.touch()
+        for device, blocked in (("", True), ("simulated", False), ("", False)):
+            with self.subTest(device=device, blocked=blocked), ExitStack() as stack:
+                stack.enter_context(patch.multiple(
+                    d, EVENT=True, EVT_DEVICE=device, SETUP=str(setup), CLOSING=threading.Event(),
+                    RP1_CACHE=(float("-inf"), {}), shutdown_recorders=Mock()))
+                server = stack.enter_context(patch.object(d, "Server")).return_value
+                server.handle_request.side_effect = d.CLOSING.set
+                stack.enter_context(patch.object(d.threading, "Thread")).return_value.is_alive.return_value = False
+                stack.enter_context(patch.object(d.signal, "signal"))
+                setup_run = stack.enter_context(patch.object(d.subprocess, "run"))
+                previews = [stack.enter_context(patch.object(rec, "start_live"))
+                            for rec in (d.REC, d.RGBREC, d.THERMREC, d.IMUREC)]
+                d.CFG.ask_camera.reset_mock()
+                d.evtget_can.reset_mock()
+                d.main()
+                server.handle_request.assert_called_once_with()
+                d.evtget_can.assert_called_once_with()
+                if blocked:
+                    setup_run.assert_not_called()
+                    d.CFG.ask_camera.assert_not_called()
+                else:
+                    setup_run.assert_called_once_with([str(setup)], check=True, timeout=20)
+                    d.CFG.ask_camera.assert_called_once_with()
+                for preview in previews:
+                    preview.assert_called_once_with()
+            if device == "simulated":
+                config.unlink()
+
+    def test_start_refreshes_cached_rp1_and_blocks_before_capture(self):
+        d = self.d
+        fn = pci_function(d.PCI_DEVICES)
+        self.assertEqual(json.loads(self.request("/api/status")[1])["rp1"]["state"], "healthy")
+        (fn / "config").write_bytes(struct.pack("<HHH", 0x1de4, 1, 0))
+        self.assertEqual(json.loads(self.request("/api/status")[1])["rp1"]["state"], "healthy")
+        code, body = self.request("/api/start", post=True)
+        self.assertEqual((code, json.loads(body)["error"]), (400, d.RP1_FAULT))
+        self.assertEqual(json.loads(self.request("/api/status")[1])["rp1"]["state"], "disabled")
+        self.assertEqual(list(d.groups()), [])
+        for rec in (d.REC, d.RGBREC, d.THERMREC, d.IMUREC):
+            rec.start_live()
+            rec._spawn.assert_not_called()
+        d.find_evt_device.assert_not_called()
+        (fn / "config").unlink()
+        group = self.start(evt=False, thermal=False)
+        self.assertEqual(json.loads(self.request("/api/status")[1])["rp1"]["state"], "unknown")
+        self.assertEqual(json.loads(self.request("/api/stop", post=True)[1])["group"], group)
+
+    def test_simulated_capture_skips_rp1_even_on_a_pi(self):
+        d = self.d
+        pci_function(d.PCI_DEVICES, command=0)
+        with patch.multiple(d, EVT_DEVICE="simulated", MLXGET="mlxget_sim", RGB_ARGS="'--fake'", IMU_ARGS="--fake"):
+            with patch.object(d, "probe_rp1", wraps=d.probe_rp1) as probe:
+                group = self.start(imu=True)
+                self.watch_once(d.REC)
+                status = json.loads(self.request("/api/status")[1])
+                self.assertEqual(status["rp1"]["state"], "skipped")
+                self.assertEqual(json.loads(self.request("/api/stop", post=True)[1])["group"], group)
+                probe.assert_not_called()
+
+    def test_missing_recorders_keep_legacy_start_error(self):
+        d = self.d
+        pci_function(d.PCI_DEVICES, command=0)
+        for available in (d.REC.event_available, d.RGBREC.available, d.THERMREC.available, d.IMUREC.available):
+            available.return_value = False
+        status = json.loads(self.request("/api/status")[1])
+        self.assertEqual(status["rp1"]["state"], "skipped")
+        code, body = self.request("/api/start", post=True)
+        self.assertEqual(code, 400)
+        self.assertIn("recorder unavailable", json.loads(body)["error"])
+
+    def test_settings_save_while_live_relaunch_waits_for_rp1(self):
+        d = self.d
+        fn = pci_function(d.PCI_DEVICES)
+        d.RGBREC.start_live()
+        live = d.RGBREC.proc
+        (fn / "config").write_bytes(struct.pack("<HHH", 0x1de4, 1, 0))
+        d.RP1_CACHE = (time.monotonic() - 6, d.RP1_CACHE[1])
+        code, body = self.request("/api/settings?rgb_size=507x380", post=True)
+        self.assertEqual((code, json.loads(body)["rgb_size"]), (200, "507x380"))
+        live.send_signal.assert_called_once_with(signal.SIGINT)
+        self.assertEqual(d.RGBREC._spawn.call_count, 1)
+        (fn / "config").unlink()
+        d.RP1_CACHE = (time.monotonic() - 6, d.RP1_CACHE[1])
+        d.RGBREC.retry_at = 0
+        self.watch_once(d.RGBREC)
+        self.assertEqual(d.RGBREC._spawn.call_count, 1)
+        self.assertEqual(d.rp1_health()["state"], "unknown")
+        (fn / "config").write_bytes(struct.pack("<HHH", 0x1de4, 1, 6))
+        d.RP1_CACHE = (time.monotonic() - 6, d.RP1_CACHE[1])
+        d.RGBREC.retry_at = 0
+        self.watch_once(d.RGBREC)
+        self.assertEqual(d.RGBREC._spawn.call_count, 2)
+        self.assertIn("507x380", d.RGBREC.command())
+
+    def test_fault_during_capture_is_latched_without_interrupting_or_overriding_exit(self):
+        d = self.d
+        fn = pci_function(d.PCI_DEVICES)
+        group = self.start()
+        evt, rgb, thermal = d.REC.proc, d.RGBREC.proc, d.THERMREC.proc
+        (fn / "config").write_bytes(struct.pack("<HHH", 0x1de4, 1, 0))
+        d.RP1_CACHE = (time.monotonic() - 6, d.RP1_CACHE[1])
+        self.watch_once(d.REC)
+        status = json.loads(self.request("/api/status")[1])
+        fault = status["rp1"]
+        self.assertEqual((status["mode"], fault["state"], status["run_rp1_fault"]), ("recording", "disabled", fault))
+        code, body = self.request("/api/start", post=True)
+        self.assertEqual((code, json.loads(body)["group"]), (200, group))
+        for proc in (evt, rgb, thermal):
+            proc.send_signal.assert_not_called()
+        rgb.returncode = 7
+        self.watch_once(d.RGBREC)
+        self.assertEqual(d.RGBREC._spawn.call_count, 1)
+        code, body = self.request("/api/stop", post=True)
+        self.assertEqual((code, json.loads(body)["group"]), (200, group))
+        run = self.run_metadata(group)
+        self.assertEqual((run["sync_state"], run["stop_reason"], run["rp1_fault"]),
+                         ("complete", "stop click", fault))
+        self.assertEqual((run["evtget_exit_code"], run["rgbget_exit_code"], run["mlxget_exit_code"]), (0, 7, 0))
+        self.assertEqual(set(run["sensor_errors"]), {"rgb"})
+        self.assertEqual(self.request(f"/download/{group}.tar")[0], 200)
+
+    def test_telemetry_age_controls_staleness_in_live_and_recording_modes(self):
+        d = self.d
+        d.REC.start_live()
+        d.RGBREC.start_live()
+        event, rgb = Path(d.STATUS), Path(d.RGBREC.STATUS)
+        status = json.loads(self.request("/api/status")[1])
+        self.assertEqual((status["evt_mode"], status["rgb"]["mode"], status["rgb"]["status"]),
+                         ("starting", "starting", {}))
+        with patch.multiple(d, EVT_DEVICE="simulated", RGB_ARGS="--fake"):
+            status = json.loads(self.request("/api/status")[1])
+            self.assertEqual((status["evt_mode"], status["rgb"]["mode"]), ("live", "live"))
+        event.write_text('{"recording":false,"events_per_s":0}')
+        rgb.write_text('{"mode":"live","capture_fps":4}')
+        old = time.time() - 80 * 60
+        os.utime(rgb, (old, old))
+        status = json.loads(self.request("/api/status")[1])
+        self.assertEqual((status["evt_mode"], status["evt"]["events_per_s"]), ("live", 0))
+        self.assertEqual((status["rgb"]["mode"], status["rgb"]["status"]), ("stale", {}))
+        os.utime(rgb, None)
+        self.assertEqual(json.loads(self.request("/api/status")[1])["rgb"]["mode"], "live")
+
+        group = self.start(thermal=False)
+        event.write_text('{"recording":true,"events_per_s":0}')
+        for p in (event, rgb):
+            os.utime(p, (old, old))
+        status = json.loads(self.request("/api/status")[1])
+        self.assertEqual((status["mode"], status["evt_mode"], status["rgb"]["mode"]),
+                         ("recording", "stale", "stale"))
+        self.assertEqual((status["evt"], status["rgb"]["status"]), ({}, {}))
+        self.assertEqual(status["sensor_errors"], {})
+        rows = json.loads(self.request("/api/recordings")[1])
+        self.assertEqual({r["state"] for r in rows if r["name"] in ("evt-" + group, "rgb-" + group)},
+                         {"telemetry stale"})
+        os.utime(event, None)
+        status = json.loads(self.request("/api/status")[1])
+        self.assertEqual((status["evt_mode"], status["evt"]["events_per_s"]), ("recording", 0))
+        self.assertEqual(self.request("/api/stop", post=True)[0], 200)
+        self.assertEqual(self.run_metadata(group)["sensor_errors"], {})
 
     def test_download_stays_gated_if_live_event_process_exits_during_sync(self):
         d = self.d

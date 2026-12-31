@@ -36,6 +36,16 @@ python3 tools/deploy/verify_capture.py /path/to/recording.tar --sensors evt rgb 
 
 The check reports missing or failed streams, invalid RAW ranges, missing RGB or thermal frames, and inconsistent RGB sync. Use the [physical acceptance checklist](release-readiness-review.md#physical-acceptance-before-calling-it-install-ready) for the sustained recording, shutdown, Safari, cross-sensor timing, and case fit checks.
 
+### RP1 faults and capture acceptance
+
+Separate RP1 GPIO and CSI failures can share a cause. Check live `/api/status` for `rp1` state and look for `Telemetry stale` in the dashboard. Start blocks RP1-dependent capture when a fresh probe confirms both memory access and DMA are disabled. Treat `unknown` as inconclusive for both clearance and fault diagnosis. There is no automatic reset.
+
+Preserve read-only evidence from status, sensor logs, and kernel logs before recovery. Use a normal supervised reboot only while the recorder is idle and has finished saving. After reboot, verify fresh sensor data and check capture metrics against acceptance thresholds.
+
+RGB uses up to 32 queue slots within a 96 MiB queued-pixel budget and records queue timing in `run.json`. IMU polls about every 25 ms, writes CSV through a bounded asynchronous queue, and records per-chip FIFO and service maxima and gaps.
+
+After smoke checks, make an authorized short all-sensor capture. Check stream loss, queue and FIFO metrics, and that the saved TAR opens and passes capture verification. Soak idle for at least 3 hours, then repeat the capture and checks to look for recurrence of the RP1 fault.
+
 ## Build another handoff
 
 Commit the intended release first, then run `sh tools/deploy/build_bundle.sh /path/to/existing/output-directory` from the repository. The packager reads committed `HEAD` and downloads the two pinned upstream revisions; uncommitted files and recordings are excluded.
