@@ -12,10 +12,10 @@ Environment=DALIL_PORT=80
 EnvironmentFile=-/etc/default/dalil-dashboard
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 ExecStart=/usr/bin/python3 -u /home/pi/tools/dashboard/dashboard.py
-# SIGTERM makes the dashboard stop a running recording cleanly (files flushed) before exiting.
+# Let the dashboard finish saving a recording before exiting, however long the storage takes.
 KillSignal=SIGTERM
 KillMode=mixed
-TimeoutStopSec=120
+TimeoutStopSec=infinity
 Restart=on-failure
 RestartSec=5
 

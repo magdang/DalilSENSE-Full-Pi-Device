@@ -35,6 +35,8 @@ After recording RGB, `sync.csv` lists the nearest saved event buffer and thermal
 3. Tick the fitted cameras and press **Start recording**.
 4. Press **Stop recording**, wait for saving to finish, then choose **Download**.
 
+Leave the Pi powered while the dashboard says **Saving**. The wait can be longer after a large event capture or on slow storage. A normal Stop or service shutdown waits for the recorders to finish writing.
+
 <details>
 <summary>Set up a new Pi</summary>
 

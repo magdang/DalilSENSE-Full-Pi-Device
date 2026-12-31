@@ -84,7 +84,6 @@ BIND = os.environ.get("DALIL_BIND", "0.0.0.0")
 DATA = Path(os.environ.get("DALIL_DATA", HOME / "data"))
 MIN_FREE_GB = 2
 LOW_STORAGE_EXIT = 5
-RECORDER_DRAIN_SECONDS = 65
 SHUTDOWN_SECONDS = 80
 CLOSING = threading.Event()
 EVENT = os.environ.get("DALIL_EVENT", "1") == "1"
@@ -509,7 +508,7 @@ class Recorder:
         self.error = ""
         self.run = None
         self.finalize_errors = {}
-        self.unreaped = {}       # keep files gated if a writer survives the drain deadline
+        self.unreaped = {}       # keep files gated if waiting for a writer fails
         self.finished = threading.Event()
         self.finished.set()
 
@@ -724,17 +723,20 @@ class Recorder:
             self.run = run
         return group
 
-    def stop_recording(self, reason="stop click", expected_group=None):
+    def stop_recording(self, reason="stop click", expected_group=None, *, wait=True):
         with self.lock:
             if self.mode == "starting" and reason == "stop click":
                 raise ValueError("The recording is still starting. Try again in a moment.")
-            if self.mode != "recording" or (expected_group is not None and self.group != expected_group):
+            if expected_group is not None and self.group != expected_group:
+                return None
+            if not wait and self.mode == "finalizing":
+                return self.group
+            if self.mode != "recording":
                 return None
             group = self.group
             self.mode = "finalizing"
             self.finished.clear()
-            click_wall, click_mono = now_wall_ms(), time.monotonic_ns()
-            run = dict(self.run)
+            run = dict(self.run, stop_click_wall_ms=now_wall_ms(), stop_click_mono_ns=time.monotonic_ns(), stop_reason=reason)
             failures = dict(self.sensor_errors)
             codes = {"evt": self.event_exit}
             processes = {}
@@ -749,13 +751,26 @@ class Recorder:
                 if proc is not None:
                     processes[side.SENSOR] = proc
 
+        args = (group, run, failures, codes, processes)
+        if not wait:
+            worker = threading.Thread(target=self._finalize_recording, args=args, kwargs={"background": True}, daemon=True)
+            try:
+                worker.start()
+            except RuntimeError:
+                # The request still owns the session if the worker could not start.
+                pass
+            else:
+                return group
+        self._finalize_recording(*args)
+        return group
+
+    def _finalize_recording(self, group, run, failures, codes, processes, *, background=False):
         gdir = DATA / group
         logs = {"evt": "evtget.log", "rgb": RGBREC.LOG, "thermal": THERMREC.LOG, "imu": IMUREC.LOG}
         statuses = {"evt": STATUS, "rgb": RGBREC.STATUS, "thermal": THERMREC.STATUS, "imu": IMUREC.STATUS}
         error = ""
         try:
             early_exits = set()
-            deadline = time.monotonic() + RECORDER_DRAIN_SECONDS
             for sensor, proc in processes.items():
                 try:
                     if proc.poll() is not None:
@@ -766,27 +781,10 @@ class Recorder:
                     failures.setdefault(sensor, "Could not interrupt %s: %s" % (sensor, e))
             for sensor, proc in processes.items():
                 try:
-                    codes[sensor] = proc.wait(timeout=max(0, deadline - time.monotonic()))
-                except subprocess.TimeoutExpired:
-                    pass
-                except OSError as e:
+                    codes[sensor] = proc.wait()
+                except (OSError, subprocess.SubprocessError) as e:
                     failures.setdefault(sensor, "Could not wait for %s: %s" % (sensor, e))
-            for sensor, proc in processes.items():
-                if proc.poll() is None:
-                    failures.setdefault(sensor, "%s recorder did not stop in time: see %s" % (sensor, logs[sensor]))
-                    try:
-                        proc.kill()
-                    except ProcessLookupError:
-                        pass
-                    except OSError as e:
-                        failures[sensor] += " (%s)" % e
-            deadline = time.monotonic() + 2
-            for sensor, proc in processes.items():
-                if codes[sensor] is None:
-                    try:
-                        codes[sensor] = proc.wait(timeout=max(0, deadline - time.monotonic()))
-                    except (subprocess.TimeoutExpired, OSError) as e:
-                        failures.setdefault(sensor, "Could not reap %s: %s" % (sensor, e))
+            for sensor in processes:
                 detail = read_json(statuses[sensor]).get("error")
                 if sensor in early_exits or codes[sensor] or detail:
                     outcome = "ended by itself" if sensor in early_exits else "stopped"
@@ -797,8 +795,7 @@ class Recorder:
                     if summary.get("frames_saved") == 0:
                         failures.setdefault(sensor, "No %s images were saved." % sensor)
 
-            run.update({"stop_click_wall_ms": click_wall, "stop_click_mono_ns": click_mono, "stop_reason": reason,
-                        "evtget_exit_code": codes["evt"], "rgbget_exit_code": codes["rgb"],
+            run.update({"evtget_exit_code": codes["evt"], "rgbget_exit_code": codes["rgb"],
                         "mlxget_exit_code": codes["thermal"], "imuget_exit_code": codes["imu"], "sensor_errors": failures, "sync_state": "finalizing"})
             with RUN_JSON:
                 write_json(gdir / "run.json", run)
@@ -823,8 +820,10 @@ class Recorder:
                 self.mode, self.group, self.started_mono = ("live" if self.proc else "off"), None, None
                 self.finished.set()
         if error:
+            if background:
+                print(error, file=sys.stderr, flush=True)
+                return
             raise FinalizationError(group, error)
-        return group
 
     def recover_recordings(self):
         """Retry sync for runs interrupted by a reboot, leaving legacy completed runs alone."""
@@ -2026,7 +2025,7 @@ function updateControls(){
  for(const g of CAMS)$('reset-'+g).disabled=locked;
 }
 async function changeRecording(next){
- if(action||!online)return;
+ if(action||!online||(next==='stop'&&!recording))return;
  const button=$('btn-'+next),active=document.activeElement,focused=active===button;
  // Some browsers do not move focus to a tapped button. Commit the field before locking it.
  if(next==='start'&&active?.matches('.fields input, .fields select'))active.blur();
@@ -2037,7 +2036,7 @@ async function changeRecording(next){
  if(next==='start'&&pending&&settingFailed){actionError='Recording was not started because a setting could not be saved.';}
  else{
   const ctl=window.AbortController?new AbortController():null;
-  const reply=post('/api/'+next,90000,ctl);
+  const reply=next==='stop'?post('/api/stop?wait=0',30000,ctl):post('/api/start',90000,ctl);
   const outcome={group:activeGroup,version:pollVersion+1,reached:false};
   const observed=new Promise(resolve=>{outcome.resolve=resolve;});
   actionStatus=outcome;poll(true);
@@ -2046,9 +2045,11 @@ async function changeRecording(next){
   else if(r.lost)await poll(true);
   if(r&&(!r.ok||r.data?.error)&&(!r.lost||!outcome.reached))
    actionError=r.data?.error||'Could not '+next+' recording.';
-  actionStatus=null;
+  // Keep Stop locked until a post-acceptance status reply replaces the previous state.
+  actionStatus=next==='stop'&&r?.ok?{accepted:true}:null;
  }
- action='';await poll(true);loadRecs();
+ if(!actionStatus?.accepted)action='';
+ await poll(true);loadRecs();
  if(focused&&(document.activeElement===document.body||document.activeElement===button)){
   const available=$('btn-'+(recording?'stop':'start'));if(!available.disabled)available.focus();}
 }
@@ -2189,6 +2190,7 @@ function poll(fresh=false){
 async function readStatus(version){
  const reply=await request('/api/status'),s=reply.data;
  if(version!==pollVersion)return;
+ if(actionStatus?.accepted){actionStatus=null;action='';}
  if(!reply.ok||!s?.settings||!s.rgb||!s.thermal||!s.imu){
   online=false;updateControls();pill('p-state','No connection · retrying…','warn');
   for(const [id,name] of [['evt','event'],['rgb','rgb'],['thermal','thermal']]){
@@ -2203,7 +2205,8 @@ async function readStatus(version){
   const previous=actionStatus.group;
   // A fresh status can restore the controls even if the action's HTTP reply was lost.
   const reached=action==='start'?s.mode==='recording'&&activeGroup&&activeGroup!==previous:
-   previous&&activeGroup===null&&(s.mode==='off'||s.mode==='live');
+   previous&&((activeGroup===previous&&s.mode==='finalizing')||
+    (activeGroup===null&&(s.mode==='off'||s.mode==='live')));
   if(reached){actionStatus.reached=true;actionStatus.resolve(null);}
  }
  const changed=recording!==(s.mode==='recording')||starting!==(s.mode==='starting')||finalizing!==(s.mode==='finalizing');
@@ -2214,7 +2217,7 @@ async function readStatus(version){
  const phase=action==='start'?(settingCount?'Saving settings…':'Starting…'):action==='stop'||finalizing?'Saving…':
   starting||(recording&&!modes.includes('recording')&&modes.includes('starting'))?'Starting…':
   recording&&!modes.includes('recording')&&Object.keys(s.sensor_errors||{}).length?'Recording failed':recording?'Recording':'Ready';
- pill('p-state',phase,recording?'rec':'');
+ pill('p-state',phase,recording||finalizing?'rec':'');
  const p=s.power;pill('p-power',p.readable?('Power: '+(p.input_volts?p.input_volts.toFixed(2)+' V ':'')+(p.flags.length?p.flags.join(', '):'ok')):'Power: unknown',
   !p.readable?'warn':(p.flags.some(f=>f.includes('now'))?'rec':(p.flags.length?'warn':'')));
  pill('p-temp','CPU temperature: '+(s.sys.temp_c!=null?s.sys.temp_c.toFixed(0)+' °C':'unknown'),s.sys.temp_c>=80?'warn':'');
@@ -2569,14 +2572,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             except OSError as e:
                 return self._send(500, {"error": "Could not initialize the recording: %s" % e})
             return self._send(200, {"group": group})
-        if self.path == "/api/stop":
+        if self.path in ("/api/stop", "/api/stop?wait=0"):
+            wait = self.path == "/api/stop"
             try:
-                group = REC.stop_recording()
+                group = REC.stop_recording(wait=wait)
             except FinalizationError as e:
                 return self._send(500, {"group": e.group, "error": str(e)})
             except ValueError as e:
                 return self._send(409, {"error": str(e)})
-            return self._send(200, {"group": group, "error": ""})
+            return self._send(200 if wait else 202, {"group": group, "error": ""})
         url = urllib.parse.urlsplit(self.path)
         if url.path == "/api/rename":
             q = {k: v[0] for k, v in urllib.parse.parse_qs(url.query, keep_blank_values=True).items()}
@@ -2730,8 +2734,11 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
 def shutdown_recorders():
     def finish():
         # A Start already in progress owns any writers it has started until it publishes the session.
-        with REC.control:
-            pass
+        with REC.lock:
+            starting = REC.mode == "starting"
+        if starting:
+            with REC.control:
+                pass
         REC.stop_recording(reason="dashboard stopped")
         REC.finished.wait()
 
@@ -2743,15 +2750,16 @@ def shutdown_recorders():
 
     deadline = time.monotonic() + SHUTDOWN_SECONDS
     workers = [threading.Thread(target=cleanup, args=(target,), daemon=True) for target in (
-        finish, REC.stop_live_for_shutdown,
+        REC.stop_live_for_shutdown,
         lambda: RGBREC.stop_all(live_only=True), lambda: THERMREC.stop_all(live_only=True),
         lambda: IMUREC.stop_all(live_only=True))]
     for worker in workers:
         worker.start()
+    cleanup(finish)
     for worker in workers:
         worker.join(max(0, deadline - time.monotonic()))
     if any(worker.is_alive() for worker in workers):
-        print("Dashboard shutdown deadline reached; unfinished recordings will be recovered on startup.",
+        print("Dashboard shutdown deadline reached while stopping live views.",
               file=sys.stderr, flush=True)
 
 

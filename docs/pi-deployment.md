@@ -24,6 +24,8 @@ From that directory, follow [Set up a new Pi](../README.md#quick-start). The `dr
 
 This procedure targets a fresh image. If `/home/pi/tools` already exists, stop the dashboard, back up that tree and the service configuration, then stage the new tools separately before switching. Leave `/home/pi/data` and `/home/pi/.config/dalil` in place.
 
+On an upgrade, check that any dashboard service drop-in leaves `KillMode=mixed` and `TimeoutStopSec=infinity` effective. A finite override can terminate the service while it is still saving a recording. If storage stops responding, a normal shutdown can remain in progress while the writes are blocked.
+
 ## 3. Sign off before the field run
 
 After reboot and the per-camera checks, record at least 10 seconds with every fitted sensor selected. Move a high-contrast target in front of the GenX320 while recording. Download the TAR and run the capture check on the Pi or another machine with Python 3. List only the sensors that were supposed to record:

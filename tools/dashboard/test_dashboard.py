@@ -372,11 +372,12 @@ class RecordingLifecycle(unittest.TestCase):
             device_readings=Mock(return_value=({}, {}))))
         self.enterContext(patch.object(d, "CFG", d.Settings()))
         self.enterContext(patch.object(d.CFG, "ask_camera"))
-        for rec in (d.RGBREC, d.THERMREC):
+        for rec in (d.RGBREC, d.THERMREC, d.IMUREC):
             self.enterContext(patch.object(rec, "STATUS", str(root / (rec.SENSOR + ".json"))))
         for rec, availability, status in ((d.REC, "event_available", d.STATUS),
                                           (d.RGBREC, "available", d.RGBREC.STATUS),
-                                          (d.THERMREC, "available", d.THERMREC.STATUS)):
+                                          (d.THERMREC, "available", d.THERMREC.STATUS),
+                                          (d.IMUREC, "available", d.IMUREC.STATUS)):
             self.enterContext(patch.object(rec, availability, return_value=True))
             self.enterContext(patch.object(rec, "_spawn", side_effect=partial(self.spawn, status=status)))
 
@@ -384,7 +385,7 @@ class RecordingLifecycle(unittest.TestCase):
     def spawn(args, log_path=None, *, status):
         proc = Mock(returncode=None)
         proc.poll.side_effect = lambda: proc.returncode
-        proc.wait.side_effect = lambda timeout: proc.returncode
+        proc.wait.side_effect = lambda timeout=None: proc.returncode
 
         def stop(sig):
             proc.returncode = 0
@@ -408,8 +409,8 @@ class RecordingLifecycle(unittest.TestCase):
         handler.send_response.assert_called_once()
         return handler.send_response.call_args.args[0], handler.wfile.getvalue()
 
-    def start(self, evt=True, rgb=True, thermal=True):
-        self.d.CFG.change(dict(record_evt=evt, record_rgb=rgb, record_thermal=thermal, record_imu=False))
+    def start(self, evt=True, rgb=True, thermal=True, imu=False):
+        self.d.CFG.change(dict(record_evt=evt, record_rgb=rgb, record_thermal=thermal, record_imu=imu))
         code, body = self.request("/api/start", post=True)
         self.assertEqual(code, 200, body)
         return json.loads(body)["group"]
@@ -479,20 +480,90 @@ class RecordingLifecycle(unittest.TestCase):
         run = self.run_metadata(group)
         self.assertEqual((run["evtget_exit_code"], run["rgbget_exit_code"], run["mlxget_exit_code"]), (7, 0, 0))
 
+    def test_async_stop_keeps_slow_recording_gated_through_shutdown(self):
+        d = self.d
+        group = self.start(imu=True)
+        event = d.REC.proc
+        procs = (event, d.RGBREC.proc, d.THERMREC.proc, d.IMUREC.proc)
+        waiting, release, shutdown_waiting = threading.Event(), threading.Event(), threading.Event()
+        payload = d.DATA / group / ("evt-" + group) / "events.raw"
+        payload.write_bytes(b"captured")
+
+        def flush(timeout=None):
+            waiting.set()
+            if timeout is not None:
+                raise subprocess.TimeoutExpired("evtget", timeout)
+            if release.wait(3):
+                with payload.open("ab") as f:
+                    f.write(b" pending flush")
+                event.returncode = 0
+            return event.returncode
+
+        def wait_for_finalization():
+            shutdown_waiting.set()
+            return finished_wait()
+
+        event.send_signal.side_effect = None
+        event.wait.side_effect = flush
+        finished_wait = d.REC.finished.wait
+        shutdown = threading.Thread(target=d.shutdown_recorders, daemon=True)
+        clock = Mock(wraps=d.time)
+        clock.monotonic.return_value = d.time.monotonic()
+        with patch.object(d, "time", clock), patch.object(d, "SHUTDOWN_SECONDS", 0), \
+                patch.object(d.REC.finished, "wait", side_effect=wait_for_finalization) as shutdown_wait:
+            try:
+                code, body = self.request("/api/stop?wait=0", post=True)
+                self.assertEqual((code, json.loads(body)["group"]), (202, group))
+                self.assertTrue(waiting.wait(3))
+                for proc in procs:
+                    proc.send_signal.assert_called_once_with(signal.SIGINT)
+                event.wait.assert_called_once_with()
+                clock.monotonic.return_value += 100
+                code, body = self.request("/api/stop?wait=0", post=True)
+                self.assertEqual((code, json.loads(body)["group"]), (202, group))
+                status = json.loads(self.request("/api/status")[1])
+                self.assertEqual((status["mode"], status["group"]), ("finalizing", group))
+                self.assertEqual(self.request("/api/start", post=True)[0], 400)
+                self.assertEqual(self.request("/api/settings?record_imu=0", post=True)[0], 409)
+                self.assertEqual(self.request(f"/download/{group}.tar")[0], 409)
+                self.assertEqual(self.request("/download/latest.tar")[0], 404)
+
+                d.CLOSING.set()
+                shutdown.start()
+                self.assertTrue(shutdown_waiting.wait(3))
+                self.assertTrue(shutdown.is_alive())
+                self.assertFalse(d.REC.finished.is_set())
+            finally:
+                release.set()
+                self.assertTrue(finished_wait(3))
+                if shutdown.ident is not None:
+                    shutdown.join(3)
+
+        self.assertFalse(shutdown.is_alive())
+        shutdown_wait.assert_called_once_with()
+        for proc in procs:
+            proc.send_signal.assert_called_once_with(signal.SIGINT)
+            proc.wait.assert_called_once_with()
+            proc.kill.assert_not_called()
+        run = self.run_metadata(group)
+        self.assertEqual((run["stop_reason"], run["sync_state"], run["imuget_exit_code"]), ("stop click", "complete", 0))
+        self.assertEqual(self.request(f"/download/{group}.tar")[0], 200)
+        self.assertEqual(payload.read_bytes(), b"captured pending flush")
+
     def test_shutdown_during_recording_finalizes_and_stops_pipelines(self):
         d = self.d
         handlers, session = {}, {}
         server = Mock()
 
         def shutdown_during_request():
-            session["group"] = self.start()
-            session["procs"] = [rec.proc for rec in (d.REC, d.RGBREC, d.THERMREC)]
+            session["group"] = self.start(imu=True)
+            session["procs"] = [rec.proc for rec in (d.REC, d.RGBREC, d.THERMREC, d.IMUREC)]
             handlers[signal.SIGTERM](signal.SIGTERM, None)
 
         server.handle_request.side_effect = shutdown_during_request
         for view in (d.VIEW, d.RGBVIEW, d.THERMALVIEW):
             self.enterContext(patch.object(view, "run", return_value=None))
-        for rec in (d.REC, d.RGBREC, d.THERMREC):
+        for rec in (d.REC, d.RGBREC, d.THERMREC, d.IMUREC):
             self.enterContext(patch.object(rec, "watch", return_value=None))
         with patch.object(d, "Server", return_value=server), patch.object(d, "SHUTDOWN_SECONDS", 5), \
                 patch.object(d.signal, "signal", side_effect=handlers.__setitem__):
@@ -501,8 +572,8 @@ class RecordingLifecycle(unittest.TestCase):
         server.server_close.assert_called_once()
         run = self.run_metadata(session["group"])
         self.assertEqual((run["stop_reason"], run["sync_state"]), ("dashboard stopped", "complete"))
-        self.assertEqual((run["evtget_exit_code"], run["rgbget_exit_code"], run["mlxget_exit_code"]), (0, 0, 0))
-        for rec, proc in zip((d.REC, d.RGBREC, d.THERMREC), session["procs"]):
+        self.assertEqual((run["evtget_exit_code"], run["rgbget_exit_code"], run["mlxget_exit_code"], run["imuget_exit_code"]), (0, 0, 0, 0))
+        for rec, proc in zip((d.REC, d.RGBREC, d.THERMREC, d.IMUREC), session["procs"]):
             proc.send_signal.assert_called_once_with(signal.SIGINT)
             proc.wait.assert_called_once()
             self.assertIsNone(rec.proc)
