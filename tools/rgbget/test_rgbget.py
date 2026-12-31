@@ -2,6 +2,7 @@
 import csv
 import errno
 import json
+import select
 import signal
 import subprocess
 import sys
@@ -172,32 +173,82 @@ class RecorderTest(unittest.TestCase):
         self.assertEqual(len(rows(self.out / "frames.csv")), 3)
         self.assertFalse(list(self.out.glob(".rgbget-*")))
 
-    def test_writer_timeout_has_typed_status_without_final_summary(self):
-        release = threading.Event()
-        entered = threading.Event()
-        threads = []
-        encode = rgb.encode
+    def test_signal_waits_for_blocked_writer_before_publishing_result(self):
+        child = """
+import signal
+import sys
+import threading
+import rgbget_pi as rgb
 
-        def blocked_writer(*args):
-            if isinstance(threading.current_thread(), rgb.Writer):
-                threads.append(threading.current_thread())
-                entered.set()
-                if not release.wait(3):
-                    raise RuntimeError("test writer release timed out")
-            return encode(*args)
+stamp = rgb.boot_ns()
+blocked = threading.Event()
+closed = threading.Event()
+atomic_write = rgb.atomic_write
+join = rgb.Writer.join
 
-        try:
-            with patch.object(rgb, "encode", blocked_writer), patch.object(rgb, "WRITER_SHUTDOWN_TIMEOUT", .02):
-                self.assertEqual(self.record(), rgb.EXIT_ERROR)
-            self.assertTrue(entered.is_set())
-            status = json.loads(self.status.read_text())
-            self.assertIn("writer did not stop", status["error"])
-            self.assertEqual((status["saved"], status["queued_unsaved"]), (0, 3))
-            self.assertFalse((self.out / "run.json").exists())
-        finally:
-            release.set()
-            for thread in threads[:1]:
-                thread.join(timeout=3)
+def capture(cam, want):
+    if cam.n == 3:
+        signal.raise_signal(signal.SIGTERM)
+        return None, None
+    cam.n += 1
+    md = {"SensorTimestamp": stamp + cam.n * 33_333_333}
+    return md, cam.base.copy() if want(md) else None
+
+def write(path, data):
+    writer = threading.current_thread()
+    if isinstance(writer, rgb.Writer) and writer.saved == 0:
+        blocked.set()
+        assert sys.stdin.buffer.read(1) == b"x"
+    atomic_write(path, data)
+
+def wait_for_writer(writer, timeout=None):
+    assert closed.is_set() and blocked.wait(4)
+    assert timeout is None and not writer.daemon
+    print("waiting for writer", file=sys.stderr, flush=True)
+    join(writer)
+
+rgb.FakeCam.next_frame = capture
+rgb.FakeCam.close = lambda cam: closed.set()
+rgb.atomic_write = write
+rgb.Writer.join = wait_for_writer
+sys.exit(rgb.main())
+"""
+        with subprocess.Popen([sys.executable, "-c", child, *self.args], cwd=Path(rgb.__file__).parent,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            try:
+                self.assertTrue(select.select([proc.stderr], [], [], 4)[0], "recorder did not reach shutdown")
+                self.assertEqual(proc.stderr.readline(), b"waiting for writer\n")
+                self.assertIsNone(proc.poll())
+                self.assertFalse((self.out / "run.json").exists())
+                self.assertNotEqual(json.loads(self.status.read_text())["mode"], "off")
+                self.assertEqual(rows(self.out / "frames.csv"), [])
+                _, error = proc.communicate(input=b"x", timeout=4)
+                self.assertEqual(proc.returncode, 0, error.decode())
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.communicate(timeout=4)
+        run = self.check_counts(0)
+        self.assertEqual((run["frames_captured"], run["frames_saved"], run["annotations"]["saved"]), (3, 3, 3))
+        self.assertEqual((run["frames_dropped_queue_full"], run["frames_queued_unsaved"]), (0, 0))
+        self.assertEqual([r["idx"] for r in rows(self.out / "frames.csv")], ["0", "1", "2"])
+
+    def test_queue_timeout_before_stop_does_not_hide_last_frame(self):
+        self.out.mkdir()
+        writer = rgb.Writer(self.out, "png", 90, False, False)
+        get = writer.q.get
+
+        def empty_then_stop(block=True, timeout=None):
+            if block:
+                writer.q.put_nowait((np.zeros((2, 2, 3), dtype=np.uint8), "last.png", [0, 1, 2, 3, *([None] * 4)], None))
+                writer.draining.set()
+                raise rgb.queue.Empty
+            return get(block=block, timeout=timeout)
+
+        with patch.object(writer.q, "get", empty_then_stop):
+            writer.run()
+        self.assertEqual((writer.error, writer.saved), ("", 1))
+        self.assertEqual([r["file"] for r in rows(self.out / "frames.csv")], ["last.png"])
 
     def test_startup_rejects_nonempty_directory_without_overwriting_files(self):
         self.out.mkdir()

@@ -68,7 +68,6 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 EXIT_ERROR, EXIT_DROPPED, EXIT_NO_CAMERA, EXIT_LOW_DISK = 1, 3, 4, 5
-WRITER_SHUTDOWN_TIMEOUT = 30
 # Names of the classes of the ready-made detection models (COCO), used when the model file brings none.
 COCO = ("person,bicycle,car,motorcycle,airplane,bus,train,truck,boat,traffic light,fire hydrant,-,stop sign,"
         "parking meter,bench,bird,cat,dog,horse,sheep,cow,elephant,bear,zebra,giraffe,-,backpack,umbrella,-,-,"
@@ -493,7 +492,7 @@ class Writer(threading.Thread):
     """Encodes and writes images off the capture loop. A full queue drops the image (counted)."""
 
     def __init__(self, out, fmt, quality, detecting, annotated):
-        super().__init__(daemon=True)
+        super().__init__(daemon=False)
         self.out, self.fmt, self.quality = out, fmt, quality
         self.q = queue.Queue(maxsize=8)
         self.draining = threading.Event()
@@ -531,10 +530,12 @@ class Writer(threading.Thread):
     def run(self):
         try:
             while True:
+                # Only an empty check made after capture stops can end the drain.
+                draining = self.draining.is_set()
                 try:
-                    item = self.q.get(timeout=.1)
+                    item = self.q.get_nowait() if draining else self.q.get(timeout=.1)
                 except queue.Empty:
-                    if self.draining.is_set():
+                    if draining:
                         break
                     continue
                 img, name, row, detections = item
@@ -901,9 +902,7 @@ def main():
                 cam.notes.append("camera shutdown failed: %s" % e)
 
     if writer:
-        writer.join(timeout=WRITER_SHUTDOWN_TIMEOUT)
-        if writer.is_alive():
-            return finish(EXIT_ERROR, "writer did not stop within %g seconds; recording may be partial" % WRITER_SHUTDOWN_TIMEOUT)
+        writer.join()
         if writer.error:
             reason, exit_code = "write error: %s" % writer.error, writer.error_code
         if dropped and not exit_code:
